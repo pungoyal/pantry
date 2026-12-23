@@ -11,6 +11,7 @@ import secrets
 import signal
 import threading
 import time
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -23,7 +24,7 @@ from . import orders, store
 from .accounts import Accounts, Household
 from .catalog import Choice, Qty, combine, grouped, normalize, plan, shown
 from .config import Config
-from .intent import Reader, Request
+from .intent import Decider, Reader, Request
 from .shop import Address, Login, ShopError, Zepto
 from .speech import Transcriber
 from .telegram import Telegram, TelegramError, strikethrough
@@ -67,6 +68,7 @@ ANSWER_WAIT = 600
 OTP_WAIT = 300
 HOLD = 180
 CARDS = 4
+PICK_CANDIDATES = 12
 PICK_HOLD, PICK_WAIT = 60, 600  # an open pick delays a held order in PICK_HOLD steps, for up to PICK_WAIT
 STALE = timedelta(minutes=5)  # a restart this late past a hold asks before ordering
 KEPT = "Still in the /basket: tap Order now to try again, or /clear to empty it."
@@ -167,7 +169,8 @@ class Bot:
         self.tg = Telegram(cfg.telegram_token)
         self.accounts = Accounts(cfg.data_dir, cfg.admin_id)
         self.transcribe = Transcriber(cfg.whisper_model)
-        self.read = Reader(cfg.anthropic_api_key)
+        self.read = Reader(cfg.gemini_api_key)
+        self.decide = Decider(cfg.gemini_api_key)
         self.jobs: queue.Queue = queue.Queue()
         self.stopping = threading.Event()
         # With the update offset on disk, a restart neither drops a pick nor redoes an update.
@@ -299,9 +302,10 @@ class Bot:
             except ShopError as e:
                 log.warning("job stopped by the shop", error=e.logged)
                 self._say(args[0], f"❌ Couldn't order: {e}.")
-            except Exception:
+            except Exception as e:
                 log.exception("job failed")
                 self._say(args[0], "Something went wrong. Nothing was ordered unless you got a ✅.")
+                self.alert(self.cfg.admin_id, f"⚠️ Bot error in {name}: {type(e).__name__}. Check logs.")
             finally:
                 self.jobs.task_done()
 
@@ -470,7 +474,11 @@ class Bot:
             self._handle(chat_id, uid, hh, text)
 
     def _handle(self, chat_id: int, uid: int, hh: Household, text: str) -> None:
-        r = self.read(text, hh.catalog().vocabulary(), [key for key, _ in hh.ledger().basket()])
+        words = hh.catalog().words()
+        basket = [key for key, _ in hh.ledger().basket()]
+        if chat_id < 0 and not hh.ledger().hold() and not self.decide.is_for_bot(text, words, basket):
+            return
+        r = self.read(text, words, basket)
         address = ()
         if r.address:
             if not (to := self._saved_address(chat_id, hh, r)):
@@ -501,6 +509,12 @@ class Bot:
         with Zepto(hh.state_file) as z:
             saved = z.addresses()
         found = [a for a in saved if a.label and f" {normalize(r.address)} " in f" {normalize(a.label)} "]
+        if not found:
+            labeled = [a for a in saved if a.label]
+            counts = Counter(normalize(a.label) for a in labeled)
+            idx = self.decide.match_address(r.address, [a.label for a in labeled])
+            if idx is not None and counts[normalize(labeled[idx].label)] == 1:
+                found = [labeled[idx]]
         log.info("address matched", matches=len(found), saved=len(saved))
         if len(found) != 1:
             labels = ", ".join(a.label for a in saved if a.label)
@@ -540,7 +554,8 @@ class Bot:
         if p.to_pick:
             with Zepto(hh.state_file) as z:
                 z.deliver_to(hh.address_id)
-                found = [(name, qty, grouped(z.search(name), CARDS)) for name, qty in p.to_pick]
+                searched = [(name, qty, grouped(z.search(name), PICK_CANDIDATES)) for name, qty in p.to_pick]
+            found = [(name, qty, self.decide.rank_picks(name, qty, cs, CARDS)) for name, qty, cs in searched]
         ready, checks = [], list(checks)
         for key, qty in p.ready:
             if (usual := orders.unusual(hh, key, qty)) is not None:

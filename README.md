@@ -6,7 +6,7 @@ Using it: [vaari-dev.github.io/pantry](https://vaari-dev.github.io/pantry/), bui
 
 ```
 Telegram ⇄ bot ─ Whisper: voice → text
-               ├ Claude: text → items, basket edits, settings
+               ├ Gemini: text → items, basket edits, settings, and fast decisions
                └ Zepto's MCP server: search, cart, bill, order
 ```
 
@@ -17,7 +17,7 @@ order is reported, never retried.
 
 GitHub environment `oracle-cloud`: variables `TELEGRAM_ADMIN_ID`, `SSH_HOST`, `SSH_USER`,
 `SSH_KNOWN_HOSTS`, optional `DEPLOY_DIR`; secrets `TELEGRAM_BOT_TOKEN`, `SSH_PRIVATE_KEY`,
-`ANTHROPIC_API_KEY`. A push to `main` deploys; a new bot token makes the old bot point everyone to
+`GEMINI_API_KEY`. A push to `main` deploys; a new bot token makes the old bot point everyone to
 the new one first. *Actions → Operate* runs `check`, `logs` or `remove`.
 
 Logs: Loki, `{service_name="pantry"}`; never message text.

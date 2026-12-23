@@ -74,14 +74,23 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_ADMIN_ID: ${{ vars.TELEGRAM_ADMIN_ID }}
           LOG_LEVEL: ${{ vars.LOG_LEVEL }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY || secrets.GOOGLE_API_KEY }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
         run: |
-          required=(TELEGRAM_BOT_TOKEN TELEGRAM_ADMIN_ID ANTHROPIC_API_KEY)
-          names=("${required[@]}" LOG_LEVEL)
+          required=(TELEGRAM_BOT_TOKEN TELEGRAM_ADMIN_ID GEMINI_API_KEY)
+          optional=(LOG_LEVEL ANTHROPIC_API_KEY)
           for name in "${required[@]}"; do
             [ -n "${!name}" ] || { echo "::error::$name is unset in the oracle-cloud environment." >&2; exit 1; }
           done
-          (umask 077; for name in "${names[@]}"; do printf '%s=%s\n' "$name" "${!name}"; done > bot.env)
+          (
+            umask 077
+            {
+              for name in "${required[@]}"; do printf '%s=%s\n' "$name" "${!name}"; done
+              for name in "${optional[@]}"; do
+                if [ -n "${!name}" ]; then printf '%s=%s\n' "$name" "${!name}"; fi
+              done
+            } > bot.env
+          )
 
       - name: Prepare the box (Docker and the deploy directory, first time only)
         run: |

@@ -1,12 +1,12 @@
 """python -m pantry            run the bot
-python -m pantry check      self-check; fails only if the shop is unreachable
+python -m pantry check      self-check; fails if the shop or Gemini API is unreachable
 python -m pantry moved      the bot on OLD_TELEGRAM_BOT_TOKEN tells everyone where this one is
 """
 
 import os
 import sys
 
-from . import config, logs, moved, orders, shop
+from . import config, intent, logs, moved, orders, shop
 from .accounts import Accounts
 from .bot import Bot
 from .shop import ShopError
@@ -24,6 +24,11 @@ def main() -> None:
     if not shop.reachable():
         sys.exit("check failed: the shop's MCP server is not reachable")
     print("ok: the shop is reachable")
+    try:
+        intent.check(cfg.gemini_api_key)
+    except Exception as e:
+        sys.exit(f"check failed: Gemini API is not ready: {type(e).__name__}")
+    print("ok: Gemini API is reachable")
     for hh in Accounts(cfg.data_dir, cfg.admin_id).all():
         try:
             orders.check(hh)

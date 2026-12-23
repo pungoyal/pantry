@@ -5,11 +5,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
-def _required(name: str) -> str:
-    value = os.environ.get(name, "").strip()
-    if not value:
-        raise SystemExit(f"{name} is not set (see .env.example)")
-    return value
+def _required(*names: str) -> str:
+    for name in names:
+        if value := os.environ.get(name, "").strip():
+            return value
+    raise SystemExit(f"{names[0]} is not set (see .env.example)")
 
 
 @dataclass(frozen=True)
@@ -19,7 +19,7 @@ class Config:
     whisper_model: str
     data_dir: Path
     health_hour: int
-    anthropic_api_key: str
+    gemini_api_key: str
 
 
 def load() -> Config:
@@ -29,5 +29,5 @@ def load() -> Config:
         whisper_model=os.environ.get("WHISPER_MODEL", "small"),
         data_dir=Path(os.environ.get("DATA_DIR", "/data")),
         health_hour=int(os.environ.get("HEALTH_CHECK_HOUR", "9")),
-        anthropic_api_key=_required("ANTHROPIC_API_KEY"),
+        gemini_api_key=_required("GEMINI_API_KEY", "GOOGLE_API_KEY"),
     )
