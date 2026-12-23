@@ -74,7 +74,7 @@ Examples:
 "2 litre cow milk, aadha kilo paneer" -> add cow milk 1 amount 2 l, paneer 1 amount 0.5 kg
 "2 milk, bananas abhi" -> add milk 2, banana 1; now
 "abhi doodh khatam ho gaya, add kar do" -> add milk 1
-"office pe bhej do 1 kg atta" -> add atta 1; address "office"
+"office pe bhej do 1 kg atta" -> add atta 1 amount 1 kg; address "office"
 "nahi, bread mat bhejo" -> change bread 0
 "basket mein kya hai" -> show_basket
 "sab cancel karo" -> clear_basket
@@ -372,7 +372,7 @@ class Decider(_Gemini):
         try:
             reply = self._genai().decisions.create(
                 model=DECISION_MODEL,
-                input=f"Grocery item asked for: {asked} ({shown(qty)})",
+                input=f"Grocery item asked for: {asked}" + (f" ({shown(qty)})" if qty else ""),
                 questions=questions,
                 timeout=DECISION_TIMEOUT,
             )
@@ -456,16 +456,12 @@ class Decider(_Gemini):
                 ),
                 "criteria": {
                     "true_description": (
-                        "The product is genuinely the requested grocery item (right category and kind). "
-                        "For a generic request like 'bread', 'milk', or 'egg', any everyday variety the household "
-                        "buys (e.g. brown bread, multigrain bread, whole wheat bread, toned/cow/full-cream milk, "
-                        "white/brown eggs) IS a match."
+                        "Genuinely the requested grocery item; for a generic request ('bread', 'milk', 'egg'), "
+                        "any everyday variety (brown/multigrain bread, toned/cow milk, white/brown eggs) matches."
                     ),
                     "false_description": (
-                        "A different product, flavoured drink, snack, dessert, condiment, loosely related item "
-                        "(e.g. condensed milk or milkshake for 'milk', eggless cake or egg noodles for 'egg'), "
-                        "or a different brand, variety, or qualifier than specified (e.g. white bread for "
-                        "'brown bread', toned milk for 'cow milk', or a different brand when one is named)."
+                        "Unrelated category, snack/drink/dessert (milkshake for 'milk', eggless cake for 'egg'), "
+                        "or wrong brand/variety/qualifier when one was specified (white bread for 'brown bread')."
                     ),
                 },
             }

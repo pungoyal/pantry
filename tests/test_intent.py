@@ -285,6 +285,11 @@ def test_rank_picks_reorders_candidates_and_falls_back_safely():
     assert Decider("key", idle).rank_picks("egg", 1, choices[:3], 4) == choices[:3]
     assert idle.decided is None
 
+    # Save-only reset picks (qty=0) omit "(×0)" from the input.
+    reset_client = FakeClient(answers=answers)
+    Decider("key", reset_client).rank_picks("egg", 0, choices, len(choices), page_size=4)
+    assert reset_client.decided["input"] == "Grocery item asked for: egg"
+
     # Fails safe to Zepto's original order on empty answers or error.
     assert Decider("key", FakeClient(answers=None)).rank_picks("egg", 1, choices, 3) == choices[:3]
     assert Decider("key", FakeClient(error=RuntimeError("down"))).rank_picks("egg", 1, choices, 3) == choices[:3]
