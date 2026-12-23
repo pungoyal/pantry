@@ -62,6 +62,17 @@ class FakeAddresses:
         return ADDRESS
 
 
+class FakeDecider:
+    def is_for_bot(self, text, vocabulary, basket):
+        return True
+
+    def rank_picks(self, asked, qty, choices, limit):
+        return choices[:limit]
+
+    def match_address(self, spoken, labels):
+        return None
+
+
 @pytest.fixture
 def bot(tmp_path, monkeypatch):
     monkeypatch.setattr(botmod, "Login", FakeLogin)
@@ -72,6 +83,7 @@ def bot(tmp_path, monkeypatch):
     b = botmod.Bot(cfg)
     b.tg = FakeTelegram()
     b.read = read_list
+    b.decide = FakeDecider()
     botmod.threading.Thread(target=b._worker, daemon=True).start()
     yield b
     for timer in b.holds.values():
@@ -79,7 +91,7 @@ def bot(tmp_path, monkeypatch):
 
 
 def read_list(text, *_):
-    """What Claude makes of a plain list: "2 bread, milk"."""
+    """What Gemini makes of a plain list: "2 bread, milk"."""
     items = []
     for part in filter(None, (p.strip() for p in text.split(","))):
         qty, _, name = part.partition(" ")
@@ -1222,3 +1234,54 @@ def test_turning_ordering_off_stops_the_countdown_at_once(bot, shop):
     bot._on_message(message("/ordering off"))
     sent(bot, "🧺 Your basket", having="Ordering is off")
     assert (bot.holds, hh.ledger().hold(), fake.opened) == ({}, None, 0)
+
+
+def test_group_gate_skips_reader_for_chatter(bot, shop):
+    called = []
+    bot.read = lambda *args: called.append(args) or Request()
+    bot.decide.is_for_bot = lambda *_: False
+    bot._on_message(message("good morning") | {"chat": {"id": -5, "type": "group"}})
+    idle(bot)
+    assert called == []
+    assert not [c for c, _, _ in bot.tg.sent if c == -5]
+
+
+def test_address_fallback_uses_labels_only_and_selects_match(bot, shop):
+    hh, fake = shop
+    seen = []
+
+    def match(spoken, labels):
+        seen.append((spoken, labels))
+        return 1
+
+    bot.decide.match_address = match
+    reads(bot, add=[("bread", 2)], address="office")
+    bot._on_message(message("2 bread to office"))
+    sent(bot, "⏳ I'll order this", having="Delivering to Work")
+    assert seen == [("office", ["Home", "Work"])]
+    tap(bot, hh)
+    said(bot, "✅ Ordered to Work")
+    assert fake.placed_to == ["addr-work"]
+
+
+def test_pick_ranking_surfaces_best_matches(bot, shop):
+    _, fake = shop
+    products = [
+        Product("Eggless Cake", "200 g", "https://shop.example/1"),
+        Product("Egg Noodles", "150 g", "https://shop.example/2"),
+        Product("Egg Puff", "1 pc", "https://shop.example/3"),
+        Product("Egg Mayo", "250 g", "https://shop.example/4"),
+        Product("Farm Fresh Eggs", "6 pcs", "https://shop.example/5"),
+    ]
+    fake.search = lambda query, limit=12: products
+    bot.decide.rank_picks = lambda asked, qty, choices, limit: [choices[-1], *choices[: limit - 1]]
+    reads(bot, add=[("egg", 1)])
+    bot._on_message(message("egg"))
+    sent(bot, "Farm Fresh Eggs")
+
+
+def test_worker_failure_alerts_admin(bot, shop):
+    bot.read = lambda *_: (_ for _ in ()).throw(RuntimeError("api down"))
+    bot._on_message(message("2 bread"))
+    said(bot, "Something went wrong.")
+    sent(bot, "⚠️ Bot error in handle:", chat=ADMIN, having="RuntimeError")

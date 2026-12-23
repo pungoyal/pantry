@@ -4,6 +4,7 @@ catalog.json: {"milk": {"aliases": ["doodh"], "choices": [{"name": "Amul Cow Mil
 """
 
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -83,8 +84,9 @@ def rupees(text: str) -> float | None:
 
 
 def normalize(text: str) -> str:
-    """ "Mummy's Home!" -> "mummy s home" """
-    return " ".join(re.sub(r"[^a-z0-9]+", " ", text.lower()).split())
+    """ "Mummy's Home!" -> "mummy s home"; keeps Indic scripts (including combining marks)."""
+    clean = unicodedata.normalize("NFC", text).casefold()
+    return " ".join(re.sub(r"[^\w\u0900-\u0d7f]+", " ", clean).replace("_", " ").split())
 
 
 def size_of(p: Product) -> tuple[int, str] | None:
@@ -166,6 +168,13 @@ class Catalog:
 
     def vocabulary(self) -> list[str]:
         return [n for key, entry in self._load().items() for n in (key, *entry.get("aliases", []))]
+
+    def words(self) -> list[str]:
+        """Canonical keys paired with aliases, e.g. ['egg (anda)', 'bread'], for intent extraction."""
+        return [
+            f"{key} ({', '.join(aliases)})" if (aliases := entry.get("aliases")) else key
+            for key, entry in self._load().items()
+        ]
 
     def learn(self, spoken: str, choice: Choice, usual: Product | None = None) -> str:
         usual = usual or choice.sizes[0]

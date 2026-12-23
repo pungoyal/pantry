@@ -24,6 +24,14 @@ def test_lookup_by_name_or_alias(catalog):
     assert catalog.lookup("Anda") == "egg"
     assert catalog.lookup("egg") == "egg"
     assert catalog.lookup("pomegranate") is None
+    assert catalog.words() == ["egg (anda)", "bread", "milk (doodh)"]
+
+
+def test_normalize_keeps_indic_scripts():
+    from pantry.catalog import normalize
+
+    assert normalize("Mummy's Home!") == "mummy s home"
+    assert normalize("2 दूध, आधा किलो पनीर!") == "2 दूध आधा किलो पनीर"
 
 
 def test_plan_splits_ready_and_to_pick(catalog):
