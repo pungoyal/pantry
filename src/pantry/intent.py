@@ -11,7 +11,7 @@ from .catalog import Choice, Qty, amount, measure, normalize, shown
 
 log = structlog.get_logger(__name__)
 
-MODEL = "gemini-3.8-flash"
+MODEL = "gemini-helium"
 DECISION_MODEL = "gemini-decision-2"
 GROUP_THRESHOLD = 0.20  # conservative: prefer passing borderline group messages to Reader over missing orders
 ADDRESS_CONFIDENCE = 0.90  # strict: never route groceries to a guessed address
