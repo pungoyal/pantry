@@ -442,7 +442,8 @@ def test_past_orders_ranks_products_by_order_count_then_recency(login_file, zept
             ],
         },
     ]
-    zepto.list_order_history = lambda **_: {"orders": history}
+    pages = {1: history[:2], 2: history[2:]}
+    zepto.list_order_history = lambda pageNumber=1, **_: {"orders": pages.get(pageNumber, [])}
     with Zepto(login_file) as z:
         past = z.past_orders()
     assert past == [

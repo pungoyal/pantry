@@ -1330,23 +1330,25 @@ def test_pick_ranking_surfaces_best_matches(bot, shop):
         Product("Egg Mayo", "250 g", "https://shop.example/4"),
         Product("Farm Fresh Eggs", "6 pcs", "https://shop.example/5"),
     ]
-    fake.search = lambda query, limit=12: products
+    fake.search = lambda query, limit=24: products
     seen = []
 
-    def rank(asked, qty, choices, limit):
-        seen.append((asked, qty, [c.name for c in choices], limit))
+    def rank(asked, qty, choices, limit, *, page_size=None):
+        seen.append((asked, qty, [c.name for c in choices], limit, page_size))
         return [choices[-1], *choices[: limit - 1]]
 
     bot.decide.rank_picks = rank
     reads(bot, add=[("egg", 1)])
     bot._on_message(message("egg"))
     sent(bot, "Farm Fresh Eggs")
+    nav = said(bot, 'More options for "egg":')
     idle(bot)
-    assert seen == [("egg", 1, [p.name for p in products], botmod.CARDS)]
+    assert seen == [("egg", 1, [p.name for p in products], len(products), botmod.CARDS)]
     offered = [t for _, t, _ in bot.tg.sent if any(p.name in t for p in products)]
     assert len(offered) == botmod.CARDS
     assert any("Farm Fresh Eggs" in t for t in offered)
     assert not any("Egg Mayo" in t for t in offered)
+    assert any(label == "Next ➡️" for label, _ in nav)
 
 
 def test_worker_failure_alerts_admin(bot, shop):

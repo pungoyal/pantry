@@ -620,14 +620,17 @@ class Bot:
                     if (key := catalog.lookup(name)) and catalog.choices(key):
                         auto_ready.append((key, qty))
                         continue
-                    live = z.search(name)
+                    live = z.search(name, limit=24)
                     if name not in skip_past and past and (picked := self._from_past(z, name, live, past)):
                         key = catalog.learn(name, picked, usual=picked.sizes[0])
                         auto_ready.append((key, qty))
                         auto_picked[key] = picked.sizes[0]
                     else:
                         searched.append((name, qty, grouped(live, PICK_CANDIDATES)))
-            found = [(name, qty, self.decide.rank_picks(name, qty, cs, CARDS)) for name, qty, cs in searched]
+            found = [
+                (name, qty, self.decide.rank_picks(name, qty, cs, len(cs), page_size=CARDS) if cs else [])
+                for name, qty, cs in searched
+            ]
         ready_items = combine(p.ready, auto_ready)
         ready, checks = [], list(checks)
         for key, qty in ready_items:

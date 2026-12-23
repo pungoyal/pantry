@@ -451,16 +451,31 @@ class Zepto:
         log.info("no new order in the history")
         return False
 
-    def past_orders(self, limit: int = 20) -> list[tuple[str, int]]:
+    def past_orders(self, limit: int = 20, pages: int = 3) -> list[tuple[str, int]]:
         """Product names from recent non-cancelled orders: (name, order_count), most frequent then most recent."""
-        try:
-            reply = self.tool("list_order_history", quiet=True, limit=limit, pageNumber=1)
-        except ShopError as e:
-            log.warning("past orders skipped", error=e.logged)
-            return []
-        if not reply:
-            return []
-        orders = [o for o in reply.get("orders") or [] if not _cancelled(o)]
+        orders: list[dict] = []
+        seen_ids: set[str] = set()
+        for page in range(1, pages + 1):
+            try:
+                reply = self.tool("list_order_history", quiet=True, limit=limit, pageNumber=page)
+            except ShopError as e:
+                log.warning("past orders skipped", error=e.logged, page=page)
+                break
+            batch = (reply or {}).get("orders") or []
+            if not batch:
+                break
+            added = 0
+            for o in batch:
+                oid = str(o.get("id") or o.get("orderId") or "")
+                if oid and oid in seen_ids:
+                    continue
+                if oid:
+                    seen_ids.add(oid)
+                if not _cancelled(o):
+                    orders.append(o)
+                added += 1
+            if not added:
+                break
         names: dict[str, str] = {}
         counts: dict[str, int] = {}
         recency: dict[str, int] = {}
