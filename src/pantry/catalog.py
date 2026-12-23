@@ -176,36 +176,31 @@ class Catalog:
             for key, entry in self._load().items()
         ]
 
-    def is_reset(self, name: str) -> bool:
-        items = self._load()
-        key = self._index(items).get(normalize(name))
-        return bool(key and items.get(key, {}).get("reset"))
-
     def saved(self) -> list[tuple[str, Choice]]:
         """Items with a remembered product: (key, first choice), sorted by key."""
         items = self._load()
         return sorted((k, cs[0]) for k, entry in items.items() if (cs := _choices(entry)))
 
     def reset(self, name: str) -> str | None:
-        """Clears the saved product for name (or its alias) and marks it reset so past orders won't auto-pick it."""
+        """Clears the saved product for name (or its alias), preserving aliases."""
         with store.edit(self.path, {}) as items:
             key = self._index(items).get(normalize(name))
             if not key or not _choices(items[key]):
                 return None
             items[key]["choices"] = []
-            items[key]["reset"] = True
             items[key].pop("options", None)
+            items[key].pop("reset", None)
             return key
 
     def reset_all(self) -> list[str]:
-        """Clears all saved products and marks them reset."""
+        """Clears all saved products, preserving aliases."""
         reset_keys = []
         with store.edit(self.path, {}) as items:
             for key, entry in items.items():
                 if _choices(entry):
                     entry["choices"] = []
-                    entry["reset"] = True
                     entry.pop("options", None)
+                    entry.pop("reset", None)
                     reset_keys.append(key)
         return sorted(reset_keys)
 

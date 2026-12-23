@@ -146,22 +146,17 @@ def test_a_pick_with_its_size_only_in_its_name_measures(tmp_path):
     assert milk.wants("2 l") == (2000, "ml") and milk.wants(2) == (1000, "ml")
 
 
-def test_reset_clears_choices_marks_reset_and_preserves_aliases(catalog):
+def test_reset_clears_choices_and_preserves_aliases(catalog):
     assert [k for k, _ in catalog.saved()] == ["bread", "egg"]
     assert catalog.reset("Anda") == "egg"
     assert catalog.choices("egg") == []
-    assert catalog.is_reset("egg") and catalog.is_reset("anda")
     assert catalog.lookup("anda") == "egg"
     assert catalog.reset("egg") is None  # already empty
     assert catalog.reset("unknown") is None
 
-    # Learning a new pick clears the reset flag.
     catalog.learn("egg", one(EGGS))
-    assert not catalog.is_reset("egg")
     assert catalog.choices("egg")[0].sizes == [EGGS]
 
-    # Reset all clears every saved item and marks each reset.
     assert catalog.reset_all() == ["bread", "egg"]
     assert catalog.saved() == []
-    assert catalog.is_reset("bread") and catalog.is_reset("egg")
     assert catalog.reset_all() == []
