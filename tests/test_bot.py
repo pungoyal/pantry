@@ -354,9 +354,11 @@ def test_more_items_restart_the_wait_and_clear_ends_it(bot, shop):
     hh, _ = shop
     bot._on_message(message("2 bread"))
     sent(bot, "⏳ I'll order this", having="Total ₹120")
+    idle(bot)
     first, offer = bot.holds[hh.id], hh.ledger().offer()
     bot._on_message(message("milk"))
     sent(bot, "⏳ I'll order this", having="Total ₹180")
+    idle(bot)
     assert first.finished.is_set()
     assert offer in bot.tg.unbuttoned
     bot._on_message(message("/clear"))
@@ -421,7 +423,7 @@ def test_a_restart_long_after_offers_instead_of_ordering(bot, shop):
 
 
 def test_a_wait_started_by_someone_who_left_goes_to_the_owner(bot, shop, monkeypatch):
-    monkeypatch.setattr(botmod, "HOLD", 0.2)
+    monkeypatch.setattr(botmod, "HOLD", 0.5)
     hh, _ = shop
     member = 7
     bot.accounts.join(member, "Ravi", bot.accounts.invite(hh.id))
@@ -475,6 +477,33 @@ def test_a_pick_while_the_options_are_still_coming_in(bot, shop):
     pid = next(iter(bot.picking))
     bot._pick(hh, f"{pid}:1:1")
     sent(bot, "⏳ I'll order this", having="Total ₹120")
+
+
+def test_a_pick_while_the_same_items_cards_are_sending(bot, shop):
+    """Tapping card 1 while card 2 of the same item is still being sent succeeds and clears sent buttons."""
+    hh, _ = shop
+    send, edited, card1 = bot.tg.send, [], {}
+
+    def tap_card_one(chat_id, text, buttons=None, markup=None, entities=None):
+        if text.startswith("Eggs 2"):
+            pid = buttons[0][1].split(":")[0]
+            bot._pick(hh, f"{pid}:0:0")
+        mid = send(chat_id, text, buttons, markup, entities)
+        if text.startswith('Which "eggs"'):
+            card1["header"] = mid
+        elif text.startswith("Eggs 1"):
+            card1["card"] = mid
+        return mid
+
+    bot.tg.send = tap_card_one
+    bot.tg.edit_text = lambda chat_id, mid, text: edited.append((chat_id, mid, text))
+    bot._on_message(message("eggs"))
+    said(bot, "Eggs 2")
+    idle(bot)
+    assert not [t for _, t, _ in bot.tg.sent if t.startswith("Something went wrong")]
+    assert (NEW, card1["header"]) in bot.tg.unbuttoned
+    assert (NEW, card1["card"]) in bot.tg.unbuttoned
+    assert edited == [(NEW, card1["header"], '"eggs": ✔ Eggs 1')]
 
 
 def restarted(bot):
@@ -1224,7 +1253,7 @@ def test_a_switch_button_in_a_group_moves_nobody(bot, shop):
 
 
 def test_ordering_turned_off_during_a_wait_asks_instead_of_ordering(bot, shop, monkeypatch):
-    monkeypatch.setattr(botmod, "HOLD", 0.2)
+    monkeypatch.setattr(botmod, "HOLD", 0.5)
     hh, fake = shop
     reads(bot, add=[("bread", 2)])
     bot._on_message(message("2 bread"))
@@ -1239,6 +1268,7 @@ def test_turning_ordering_off_stops_the_countdown_at_once(bot, shop):
     reads(bot, add=[("bread", 2)])
     bot._on_message(message("2 bread"))
     said(bot, "⏳ I'll order this")
+    idle(bot)
     bot._on_message(message("/ordering off"))
     sent(bot, "🧺 Your basket", having="Ordering is off")
     assert (bot.holds, hh.ledger().hold(), fake.opened) == ({}, None, 0)

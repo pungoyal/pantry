@@ -12,7 +12,7 @@ RUN --mount=from=ghcr.io/astral-sh/uv:0.14.0@sha256:63f073253f2826c7776cfd6072c0
 
 ARG WHISPER_MODEL=small
 ENV HF_HOME=/opt/hf PYTHONUNBUFFERED=1 DATA_DIR=/data
-RUN python -c "from faster_whisper import WhisperModel; WhisperModel('${WHISPER_MODEL}', device='cpu', compute_type='int8')" \
+RUN python -c "import os, tempfile, wave; from faster_whisper import WhisperModel; m = WhisperModel('${WHISPER_MODEL}', device='cpu', compute_type='int8'); d = tempfile.TemporaryDirectory(); wav = os.path.join(d.name, 's.wav'); w = wave.open(wav, 'wb'); w.setnchannels(1); w.setsampwidth(2); w.setframerate(16000); w.writeframes(b'\x00' * 32000); w.close(); list(m.transcribe(wav, language='en', beam_size=5, vad_filter=True)[0]); d.cleanup()" \
  && chmod -R a+rX /opt/hf
 ENV HF_HUB_OFFLINE=1
 RUN mkdir -p /data && chown bot:bot /data

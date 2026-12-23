@@ -665,8 +665,17 @@ class Bot:
         self._start_picking(chat_id, hh, asks, checks, when, address)
 
     def _send_ask(
-        self, chat_id: int, pid: str, n: int, name: str, qty: Qty, choices: list[Choice], page: int = 0
+        self,
+        chat_id: int,
+        pid: str,
+        n: int,
+        name: str,
+        qty: Qty,
+        choices: list[Choice],
+        page: int = 0,
+        ids: list[int | None] | None = None,
     ) -> list[int | None]:
+        out = [] if ids is None else ids
         start = page * CARDS
         batch = choices[start : start + CARDS]
         total = len(choices)
@@ -677,16 +686,22 @@ class Bot:
         else:
             header = f'Which "{name}" ({shown(qty)}){pages}?' if pages else f'Which "{name}" ({shown(qty)})?'
             skip = "Skip this item"
-        ids: list[int | None] = [self._say(chat_id, header, [(skip, f"{pid}:{n}:x")])]
-        ids += [self._offer(chat_id, choice, qty, f"{pid}:{n}:{start + i}") for i, choice in enumerate(batch)]
+
+        def record(mid: int | None) -> None:
+            with self.lock:
+                out.append(mid)
+
+        record(self._say(chat_id, header, [(skip, f"{pid}:{n}:x")]))
+        for i, choice in enumerate(batch):
+            record(self._offer(chat_id, choice, qty, f"{pid}:{n}:{start + i}"))
         if total > CARDS:
             nav = []
             if page > 0:
                 nav.append(("⬅️ Previous", f"{pid}:{n}:p{page - 1}"))
             if start + CARDS < total:
                 nav.append(("Next ➡️", f"{pid}:{n}:p{page + 1}"))
-            ids.append(self._say(chat_id, f'More options for "{name}":', nav))
-        return ids
+            record(self._say(chat_id, f'More options for "{name}":', nav))
+        return out
 
     def _start_picking(
         self, chat_id: int, hh: Household, asks: list, checks: list[Check], when: str, address: tuple
@@ -715,7 +730,7 @@ class Bot:
                 for mid in filter(None, ids):
                     self.tg.remove_buttons(chat_id, mid)
         for n, (name, qty, choices, ids) in new_asks.items():
-            ids.extend(self._send_ask(chat_id, pid, n, name, qty, choices))
+            self._send_ask(chat_id, pid, n, name, qty, choices, ids=ids)
         for n, check in new_checks.items():
             self._send_check(chat_id, hh, pid, n, check)
         self._save()
@@ -823,16 +838,17 @@ class Bot:
         if not checking and choice.startswith("p"):
             for mid in filter(None, old_ids):
                 self.tg.remove_buttons(picking.chat_id, mid)
-            new_ids = self._send_ask(picking.chat_id, pid, n, name, qty, choices, page)
+            new_ids: list[int | None] = []
             with self.lock:
                 if pid in self.picking and n in self.picking[pid].asks:
                     self.picking[pid].asks[n] = (name, qty, choices, new_ids)
+            self._send_ask(picking.chat_id, pid, n, name, qty, choices, page, ids=new_ids)
             self._save()
             return
         self._save()
         for mid in filter(None, ids):
             self.tg.remove_buttons(picking.chat_id, mid)
-        if ids[0]:
+        if ids and ids[0]:
             self.tg.edit_text(picking.chat_id, ids[0], f'"{name}": {result}')
         if check:
             self._send_check(picking.chat_id, hh, pid, n, check)
@@ -1043,8 +1059,8 @@ class Bot:
             text = f"🧺 The shop's total is ₹{out.item_total:g}, below the ₹{hh.min_order:g} minimum; send more to add."
         elif out.held:
             text = f"⏳ I'll order this in {HOLD // 60} minutes; send more to add, or tap Order now.\n\n{_basket(hh)}"
-            self._offer_now(chat_id, hh, f"{text}\n{details}".strip())
-            return self._hold(chat_id, hh, HOLD)
+            self._hold(chat_id, hh, HOLD)
+            return self._offer_now(chat_id, hh, f"{text}\n{details}".strip())
         elif out.asking_first:
             return self._offer_now(chat_id, hh, f"{_basket(hh)}\n\nOrdering is off: tap Order now to order this.")
         else:
