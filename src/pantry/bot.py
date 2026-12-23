@@ -516,13 +516,15 @@ class Bot:
         hh = self.accounts.get(hh.id) or hh
         if r.clear_basket:
             self._clear(chat_id, hh)
+        skip_past: set[str] = set()
         if r.reset_all:
             self._reset_all(chat_id, hh)
         elif r.reset:
-            self._reset(chat_id, hh, r.reset)
+            add_keys = {hh.catalog().lookup(n) or normalize(n) for n, _ in r.add}
+            skip_past = self._reset(chat_id, hh, r.reset, defer_keys=add_keys)
         checks = self._change_basket(chat_id, hh, r.change) if r.change else []
         if r.add or checks:
-            return self._add(chat_id, hh, r.add, "now" if r.now else "hold", address, checks)
+            return self._add(chat_id, hh, r.add, "now" if r.now else "hold", address, checks, skip_past)
         if address and hh.ledger().basket():
             hh.ledger().set_address(*address)
         if r.now:
@@ -607,13 +609,20 @@ class Bot:
         return None
 
     def _add(
-        self, chat_id: int, hh: Household, items: list[tuple[str, Qty]], when: str, address: tuple, checks=()
+        self,
+        chat_id: int,
+        hh: Household,
+        items: list[tuple[str, Qty]],
+        when: str,
+        address: tuple,
+        checks=(),
+        skip_past: set[str] = frozenset(),
     ) -> None:
         catalog = hh.catalog()
         p = plan(items, catalog)
         found, auto_ready, auto_picked = [], [], {}
         if p.to_pick:
-            need_past = any(not catalog.is_reset(name) for name, _ in p.to_pick)
+            need_past = any(name not in skip_past for name, _ in p.to_pick)
             with Zepto(hh.state_file) as z:
                 z.deliver_to(hh.address_id)
                 past = _group_past(z.past_orders()) if need_past else []
@@ -623,7 +632,7 @@ class Bot:
                         auto_ready.append((key, qty))
                         continue
                     live = z.search(name)
-                    if not catalog.is_reset(name) and past and (picked := self._from_past(z, name, live, past)):
+                    if name not in skip_past and past and (picked := self._from_past(z, name, live, past)):
                         key = catalog.learn(name, picked, usual=picked.sizes[0])
                         auto_ready.append((key, qty))
                         auto_picked[key] = picked.sizes[0]
@@ -663,23 +672,48 @@ class Bot:
             self._say(chat_id, f"Got: {_items(ready)}. " + ("Pick the rest:" if asks else "One question:"))
         self._start_picking(chat_id, hh, asks, checks, when, address)
 
+    def _send_ask(
+        self, chat_id: int, pid: str, n: int, name: str, qty: Qty, choices: list[Choice], page: int = 0
+    ) -> list[int | None]:
+        start = page * CARDS
+        batch = choices[start : start + CARDS]
+        total = len(choices)
+        pages = f" ({start + 1}–{start + len(batch)} of {total})" if total > CARDS else ""
+        if qty == 0:
+            header = f'Choose new product for "{name}"{pages}:' if pages else f'Choose new product for "{name}":'
+            skip = "Cancel"
+        else:
+            header = f'Which "{name}" ({shown(qty)}){pages}?' if pages else f'Which "{name}" ({shown(qty)})?'
+            skip = "Skip this item"
+        ids: list[int | None] = [self._say(chat_id, header, [(skip, f"{pid}:{n}:x")])]
+        ids += [self._offer(chat_id, choice, qty, f"{pid}:{n}:{start + i}") for i, choice in enumerate(batch)]
+        if total > CARDS:
+            nav = []
+            if page > 0:
+                nav.append(("⬅️ Previous", f"{pid}:{n}:p{page - 1}"))
+            if start + CARDS < total:
+                nav.append(("Next ➡️", f"{pid}:{n}:p{page + 1}"))
+            ids.append(self._say(chat_id, f'More options for "{name}":', nav))
+        return ids
+
     def _start_picking(
         self, chat_id: int, hh: Household, asks: list, checks: list[Check], when: str, address: tuple
     ) -> None:
         """Joins the chat's open picking, if any."""
+        priority = {"save": 0, "hold": 1, "now": 2}
         with self.lock:
             mine = [(k, v) for k, v in self.picking.items() if (v.chat_id, v.household) == (chat_id, hh.id)]
             stale = [self.picking.pop(k) for k, v in mine if time.time() - v.started >= PICK_WAIT]
             pid, picking = next(((k, v) for k, v in mine if k in self.picking), None) or (
                 secrets.token_hex(4),
-                Picking(chat_id, hh.id, {}),
+                Picking(chat_id, hh.id, {}, when=when),
             )
             new_asks = dict(enumerate(asks, picking.numbered))
             new_checks = dict(enumerate(checks, picking.numbered + len(asks)))
             picking.numbered += len(asks) + len(checks)
             picking.asks |= new_asks
             picking.checks |= new_checks
-            picking.when = "now" if "now" in (picking.when, when) else when
+            picking.when = max((picking.when, when), key=priority.__getitem__)
             picking.address = address or picking.address
             picking.started = time.time()
             self.picking[pid] = picking
@@ -689,8 +723,7 @@ class Bot:
                 for mid in filter(None, ids):
                     self.tg.remove_buttons(chat_id, mid)
         for n, (name, qty, choices, ids) in new_asks.items():
-            ids.append(self._say(chat_id, f'Which "{name}" ({shown(qty)})?', [("Skip this item", f"{pid}:{n}:x")]))
-            ids += [self._offer(chat_id, choice, qty, f"{pid}:{n}:{i}") for i, choice in enumerate(choices)]
+            ids.extend(self._send_ask(chat_id, pid, n, name, qty, choices))
         for n, check in new_checks.items():
             self._send_check(chat_id, hh, pid, n, check)
         self._save()
@@ -755,30 +788,55 @@ class Bot:
             if n not in open_:
                 log.info("pick ignored", reason="stale or already answered")
                 return
-            if checking:
+            if not checking and choice.startswith("p"):
+                try:
+                    page = int(choice[1:])
+                except ValueError:
+                    return
+                name, qty, choices, old_ids = picking.asks[n]
+                if not 0 <= page * CARDS < len(choices):
+                    return
+                old_ids = list(old_ids)
+                picking.started = time.time()
+            elif checking:
                 c = picking.checks.pop(n)
                 name, ids, qty = c.item, c.ids, {"a": c.asked, "u": c.usual}.get(choice)
                 result = "✖ skipped" if qty is None else f"✔ {shown(qty)}"
                 (picking.changed if c.change else picking.picked).extend([] if qty is None else [(name, qty)])
             else:
                 name, qty, choices, ids = picking.asks.pop(n)
-                result = "✖ skipped"
+                result = "✖ cancelled" if qty == 0 else "✖ skipped"
                 if choice != "x":
                     i, _, size = choice.partition(".")
                     picked = choices[int(i)]
                     pack = picked.sizes[int(size)] if size else orders.usual_pack(picked, qty)
                     key = hh.catalog().learn(name, picked, pack)
                     result = f"✔ {picked.name}" + (f" {pack.size}" if size else "")
-                    if (usual := orders.unusual(hh, key, qty)) is not None:
+                    if qty == 0:
+                        result += " (saved)"
+                    elif (usual := orders.unusual(hh, key, qty)) is not None:
                         check = picking.checks[n] = Check(key, qty, usual, False, [])
                     else:
                         picking.picked.append((key, qty))
-            done = not (picking.asks or picking.checks)
-            log.info(
-                "item picked" if choice != "x" else "item skipped", remaining=len(picking.asks) + len(picking.checks)
-            )
-            if done:
-                self.picking.pop(pid)
+            if not checking and choice.startswith("p"):
+                pass
+            else:
+                done = not (picking.asks or picking.checks)
+                log.info(
+                    "item picked" if choice != "x" else "item skipped",
+                    remaining=len(picking.asks) + len(picking.checks),
+                )
+                if done:
+                    self.picking.pop(pid)
+        if not checking and choice.startswith("p"):
+            for mid in filter(None, old_ids):
+                self.tg.remove_buttons(picking.chat_id, mid)
+            new_ids = self._send_ask(picking.chat_id, pid, n, name, qty, choices, page)
+            with self.lock:
+                if pid in self.picking and n in self.picking[pid].asks:
+                    self.picking[pid].asks[n] = (name, qty, choices, new_ids)
+            self._save()
+            return
         self._save()
         for mid in filter(None, ids):
             self.tg.remove_buttons(picking.chat_id, mid)
@@ -795,6 +853,8 @@ class Bot:
             self._change_basket(chat_id, hh, picking.changed, checked=True)
         catalog = hh.catalog()
         picked = [(k, q) for k, q in picking.picked if catalog.choices(k)]
+        if picking.when == "save" and not picked and not picking.changed:
+            return
         if picked or picking.when == "now" or (hh.ledger().basket() and not picking.changed):
             return self._order(chat_id, hh, picked, picking.when, picking.address)
         if picking.changed:
@@ -855,7 +915,7 @@ class Bot:
         else:
             self._reset(chat_id, hh, [key])
 
-    def _reset(self, chat_id: int, hh: Household, names: list[str]) -> None:
+    def _reset(self, chat_id: int, hh: Household, names: list[str], *, defer_keys: set[str] = frozenset()) -> set[str]:
         catalog = hh.catalog()
         done, missing = [], []
         for name in names:
@@ -867,17 +927,30 @@ class Bot:
         if done:
             self._drop_from_basket(chat_id, hh, set(done))
             log.info("variants reset", count=len(done))
-            joined = ", ".join(f'"{k}"' for k in done)
-            self._say(chat_id, f"Reset {joined}. Next time you ask, I'll show you options to pick.")
+            to_show = [k for k in done if k not in defer_keys]
+            if to_show:
+                with Zepto(hh.state_file) as z:
+                    z.deliver_to(hh.address_id)
+                    searched = [(k, grouped(z.search(k, limit=24), PICK_CANDIDATES)) for k in to_show]
+                asks = []
+                for k, cs in searched:
+                    ranked = self.decide.rank_picks(k, 0, cs, len(cs), page_size=CARDS) if cs else []
+                    if ranked:
+                        asks.append((k, 0, ranked, []))
+                    else:
+                        self._say(chat_id, f'Reset "{k}", but couldn\'t find options for it right now.')
+                if asks:
+                    self._start_picking(chat_id, hh, asks, [], "save", ())
         for name in missing:
             self._say(chat_id, f'No saved product for "{name}".')
+        return set(done)
 
     def _reset_all(self, chat_id: int, hh: Household) -> None:
         if not (done := hh.catalog().reset_all()):
             return self._say(chat_id, "No saved products to reset.")
         self._drop_from_basket(chat_id, hh, set(done))
         log.info("variants reset", count=len(done), all=True)
-        self._say(chat_id, "Reset all saved products. Next time you ask for an item, I'll show you options to pick.")
+        self._say(chat_id, "Cleared all saved preferences. Next time you ask for an item, I'll check your past orders.")
 
     def _hold(self, chat_id: int, hh: Household, seconds: float) -> None:
         hh.ledger().set_hold(chat_id, datetime.now() + timedelta(seconds=seconds))

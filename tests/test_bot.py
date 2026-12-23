@@ -66,7 +66,7 @@ class FakeDecider:
     def is_for_bot(self, text, vocabulary, basket):
         return True
 
-    def rank_picks(self, asked, qty, choices, limit):
+    def rank_picks(self, asked, qty, choices, limit, *, page_size=None):
         return choices[:limit]
 
     def match_address(self, spoken, labels):
@@ -1390,15 +1390,12 @@ def test_past_order_out_of_stock_falls_back_to_options(bot, shop):
     assert not any(t.startswith("Picked from past orders:") for _, t, _ in bot.tg.sent)
 
 
-def test_reset_command_buttons_and_skips_past_orders_next_time(bot, shop):
+def test_reset_item_shows_paginated_options_and_saves_without_ordering(bot, shop):
     hh, fake = shop
-    amul = Product("Amul Taaza Milk", "500 ml", "https://shop.example/pn/amul/pvid/pv-500", "₹30")
-    fake.past_orders = lambda **_: [(amul, 6)]
-    fake.search = lambda query, limit=12: [
-        amul,
-        Product("Mother Dairy Milk", "500 ml", "https://shop.example/pn/md/pvid/pv-md", "₹32"),
+    products = [
+        Product(f"Milk Brand {i}", "500 ml", f"https://shop.example/pn/m{i}/pvid/pv-{i}", "₹30") for i in range(1, 7)
     ]
-    bot.decide.match_past = lambda asked, candidates: [0]
+    fake.search = lambda query, limit=24: products
 
     # /reset lists saved items with buttons.
     bot._on_message(message("/reset"))
@@ -1407,38 +1404,49 @@ def test_reset_command_buttons_and_skips_past_orders_next_time(bot, shop):
     milk_btn = next(data for label, data in buttons if label == "🔄 Reset milk")
     assert any(label == "🔄 Reset all" for label, _ in buttons)
 
-    # Tapping the milk reset button resets milk and removes it from any basket.
+    # Tapping the milk reset button clears milk, removes it from basket, and shows page 1 (1–4 of 6).
     hh.ledger().set_basket([("milk", 1)])
     msg_id = len(bot.tg.sent)
     bot._on_button(
         {"id": "q", "from": {"id": NEW}, "data": milk_btn, "message": {"chat": {"id": NEW}, "message_id": msg_id}}
     )
-    sent(bot, 'Reset "milk".')
+    sent(bot, 'Choose new product for "milk" (1–4 of 6):')
+    nav = said(bot, 'More options for "milk":')
     idle(bot)
     assert hh.catalog().choices("milk") == []
-    assert hh.catalog().is_reset("milk")
     assert hh.ledger().basket() == []
+    next_btn = next(data for label, data in nav if label == "Next ➡️")
 
-    # Next time user asks for milk, past orders are skipped and options are shown.
-    reads(bot, add=[("milk", 1)])
-    bot._on_message(message("milk"))
-    said(bot, 'Which "milk"')
+    # Tap Next ➡️ to view page 2 (5–6 of 6), then pick item 5 (Milk Brand 5).
+    bot._on_button({"id": "q", "from": {"id": NEW}, "data": next_btn})
+    sent(bot, 'Choose new product for "milk" (5–6 of 6):')
+    pick_btn = said(bot, "Milk Brand 5")[0][1]
+    bot._on_button({"id": "q", "from": {"id": NEW}, "data": pick_btn})
     idle(bot)
-    assert not any(t.startswith("Picked from past orders:") for _, t, _ in bot.tg.sent)
+
+    # Saved to catalog without adding to basket or ordering.
+    [saved] = hh.catalog().choices("milk")
+    assert saved.sizes[0].name == "Milk Brand 5"
+    assert hh.ledger().basket() == []
+    assert fake.orders == 0
 
 
 def test_natural_language_reset_and_order_shows_options_immediately(bot, shop):
     hh, _ = shop
     reads(bot, reset=["milk"], add=[("milk", 2)])
     bot._on_message(message("reset milk and order 2 milk"))
-    sent(bot, 'Reset "milk".')
     said(bot, 'Which "milk" (×2)?')
     idle(bot)
-    assert hh.catalog().is_reset("milk")
+    assert hh.catalog().choices("milk") == []
 
 
-def test_reset_all_command_and_missing_item(bot, shop):
-    hh, _ = shop
+def test_reset_all_clears_local_preferences_and_allows_past_orders_next_time(bot, shop):
+    hh, fake = shop
+    amul = Product("Amul Taaza Milk", "500 ml", "https://shop.example/pn/amul/pvid/pv-500", "₹30")
+    fake.past_orders = lambda **_: [(amul, 6)]
+    fake.search = lambda query, limit=12: [amul]
+    bot.decide.match_past = lambda asked, candidates: [0]
+
     bot._on_message(message("/reset cheese"))
     sent(bot, 'No saved product for "cheese".')
     bot._on_message(message("/reset"))
@@ -1449,11 +1457,17 @@ def test_reset_all_command_and_missing_item(bot, shop):
     bot._on_button(
         {"id": "q", "from": {"id": NEW}, "data": reset_all_btn, "message": {"chat": {"id": NEW}, "message_id": msg_id}}
     )
-    sent(bot, "Reset all saved products.")
+    sent(bot, "Cleared all saved preferences.")
     idle(bot)
     assert hh.catalog().saved() == []
     bot._on_message(message("/reset"))
     sent(bot, "No saved products to reset.")
+    idle(bot)
+
+    # Next time user speaks milk, past orders ARE checked and auto-selected.
+    reads(bot, add=[("milk", 1)])
+    bot._on_message(message("milk"))
+    sent(bot, "Picked from past orders:", having="milk → Amul Taaza Milk (500 ml)")
     idle(bot)
 
 
@@ -1490,7 +1504,7 @@ def test_duplicate_reset_names_and_open_picking_and_long_key_hint(bot, shop):
     )
     reads(bot, reset=["milk", "doodh"])
     bot._on_message(message("reset milk and doodh"))
-    sent(bot, 'Reset "milk".')
+    sent(bot, 'Choose new product for "milk":')
     idle(bot)
     assert not any('No saved product for "doodh"' in t for _, t, _ in bot.tg.sent)
 

@@ -345,9 +345,11 @@ class Decider(_Gemini):
             log.warning("group gate failed", error=type(e).__name__)
             return True
 
-    def rank_picks(self, asked: str, qty: Qty, choices: list[Choice], limit: int) -> list[Choice]:
-        """Ranks candidate shop products for a first-time pick; falls back to the shop's order on error."""
-        if len(choices) <= limit:
+    def rank_picks(
+        self, asked: str, qty: Qty, choices: list[Choice], limit: int, *, page_size: int | None = None
+    ) -> list[Choice]:
+        """Ranks candidate shop products for picking; falls back to the shop's order on error."""
+        if len(choices) <= (page_size or limit):
             return choices[:limit]
         started = time.monotonic()
         questions = {
