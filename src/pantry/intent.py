@@ -15,7 +15,7 @@ MODEL = "gemini-helium"
 DECISION_MODEL = "gemini-decision-2"
 GROUP_THRESHOLD = 0.20  # conservative: prefer passing borderline group messages to Reader over missing orders
 ADDRESS_CONFIDENCE = 0.90  # strict: never route groceries to a guessed address
-PAST_MATCH_THRESHOLD = 0.70  # genuine product match in past orders; falls back to options when unsure
+PAST_MATCH_THRESHOLD = 0.55  # genuine product match in past orders; falls back to options when unsure
 DECISION_TIMEOUT = 5.0
 
 _LETTER = r"a-z\u0900-\u0d7f"
@@ -456,8 +456,10 @@ class Decider(_Gemini):
                 ),
                 "criteria": {
                     "true_description": (
-                        "The product is genuinely the requested grocery item (right category and kind, "
-                        "e.g. fresh milk for 'milk', white/brown eggs for 'egg', whole wheat atta for 'atta')."
+                        "The product is genuinely the requested grocery item (right category and kind). "
+                        "For a generic request like 'bread', 'milk', or 'egg', any everyday variety the household "
+                        "buys (e.g. brown bread, multigrain bread, whole wheat bread, toned/cow/full-cream milk, "
+                        "white/brown eggs) IS a match."
                     ),
                     "false_description": (
                         "A different product, flavoured drink, snack, dessert, condiment, loosely related item "
@@ -477,6 +479,7 @@ class Decider(_Gemini):
                 timeout=DECISION_TIMEOUT,
             )
             answers = reply.answers or {}
+            probs = [a.noul for i in range(len(candidates)) if (a := answers.get(f"p{i}")) is not None]
             matched = [
                 i
                 for i in range(len(candidates))
@@ -488,6 +491,7 @@ class Decider(_Gemini):
                 seconds=round(time.monotonic() - started, 2),
                 candidates=len(candidates),
                 matched=len(matched),
+                top_prob=round(max(probs), 3) if probs else None,
             )
             return matched
         except Exception as e:
