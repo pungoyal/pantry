@@ -35,6 +35,7 @@ class FakeZepto:
         self.history_down = 0  # order history reads that fail
         self.history_lag = 1  # reads after an order that still miss it
         self.lagging = 0
+        self.tools: list[dict] = []
 
     def __call__(self, url, body, headers):
         parts = urlsplit(url)
@@ -47,10 +48,11 @@ class FakeZepto:
             return 401, {}, b'{"error":"unauthorized"}'
         msg = json.loads(body)
         if msg["method"] != "tools/call":
+            result = {"tools": self.tools} if msg["method"] == "tools/list" else {}
             return (
                 200,
                 {"mcp-session-id": "s1"},
-                json.dumps({"jsonrpc": "2.0", "id": msg.get("id"), "result": {}}).encode(),
+                json.dumps({"jsonrpc": "2.0", "id": msg.get("id"), "result": result}).encode(),
             )
         name, args = msg["params"]["name"], msg["params"]["arguments"]
         self.calls.append((name, args))
@@ -457,25 +459,30 @@ def test_past_orders_ranks_variants_by_order_count_then_recency(login_file, zept
     ]
 
 
-def test_past_orders_falls_back_to_get_order_details_and_stops_on_refusal(login_file, zepto):
+def test_past_orders_discovers_order_detail_tool_and_stops_on_refusal(login_file, zepto):
+    zepto.tools = [
+        {"name": "list_order_history", "inputSchema": {"properties": {"limit": {"type": "integer"}}}},
+        {"name": "create_order", "inputSchema": {"properties": {"userAddressId": {"type": "string"}}}},
+        {"name": "get_order_status", "inputSchema": {"properties": {"order_id": {"type": "string"}}}},
+    ]
     zepto.list_order_history = lambda **_: {
         "orders": [{"id": "o1", "formattedStatus": "DELIVERED"}, {"id": "o2", "formattedStatus": "DELIVERED"}]
     }
     details = {
         "o1": {"items": [{"productVariantId": "pv-1", "productName": "Brown Bread", "formattedPacksize": "400 g"}]},
-        "o2": {"order": {"products": [{"productVariantId": "pv-1", "name": "Brown Bread", "packSize": "400 g"}]}},
+        "o2": {"order": {"products": [{"product_variant_id": "pv-1", "name": "Brown Bread", "pack_size": "400 g"}]}},
     }
-    zepto.get_order_details = lambda orderId: details[orderId]
+    zepto.get_order_status = lambda order_id: details[order_id]
     with Zepto(login_file) as z:
         past = z.past_orders()
     assert [(p.variant, p.size, count) for p, count in past] == [("pv-1", "400 g", 2)]
 
-    # If get_order_details is refused, stop calling it after the first refusal and return [].
+    # If the discovered detail tool is refused, stop calling it after the first refusal and return [].
     zepto.calls.clear()
-    zepto.refusals["get_order_details"] = "unknown tool"
+    zepto.refusals["get_order_status"] = "not allowed"
     with Zepto(login_file) as z:
         assert z.past_orders() == []
-    assert sum(1 for name, _ in zepto.calls if name == "get_order_details") == 1
+    assert sum(1 for name, _ in zepto.calls if name == "get_order_status") == 1
 
 
 def test_past_orders_fails_safe_on_transport_error(login_file, zepto, monkeypatch):
