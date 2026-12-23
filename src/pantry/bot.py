@@ -4,6 +4,7 @@ One worker thread runs the jobs, one at a time, so orders never overlap. /setup 
 and signs in on its own thread; the polling thread hands it the person's answers through `replies`.
 """
 
+import dataclasses
 import math
 import queue
 import re
@@ -22,7 +23,7 @@ from structlog.contextvars import bind_contextvars, bound_contextvars, clear_con
 
 from . import orders, store
 from .accounts import Accounts, Household
-from .catalog import Choice, Qty, combine, grouped, normalize, plan, shown
+from .catalog import QUANTITY, Choice, Product, Qty, combine, grouped, normalize, plan, same_product, shown
 from .config import Config
 from .intent import Decider, Reader, Request
 from .shop import Address, Login, ShopError, Zepto
@@ -35,6 +36,7 @@ COMMANDS = {
     "basket": "What is waiting to be ordered",
     "clear": "Empty the waiting basket",
     "usual": "What we usually need around now",
+    "reset": "Reset saved product for an item",
     "settings": "Address, limits, ordering on/off",
     "members": "Who orders with this account",
     "invite": "Let someone order with your account",
@@ -117,6 +119,21 @@ def _basket(hh: Household) -> str:
 
 def _order_now(hh: Household) -> list[tuple[str, str]]:
     return [("🛒 Order now", f"now:{hh.id}")]
+
+
+def _group_past(past: list[tuple[Product, int]]) -> list[tuple[Choice, int]]:
+    """Groups past variants by product; first size is the most-ordered variant, list sorted by total orders."""
+    groups: list[list] = []
+    for idx, (p, count) in enumerate(past):
+        if same := next((g for g in groups if same_product(g[0].sizes[0], p)), None):
+            if all(p.variant != s.variant for s in same[0].sizes):
+                same[0].sizes.append(p)
+            same[1] += count
+        else:
+            name = QUANTITY.sub(" ", p.name).strip() or p.name
+            groups.append([Choice(name, [p]), count, idx])
+    groups.sort(key=lambda g: (-g[1], g[2]))
+    return [(c, total) for c, total, _ in groups]
 
 
 class SetupStopped(Exception):
@@ -414,6 +431,8 @@ class Bot:
         elif command == "/usual":
             due = hh.ledger().due()
             self._say(chat_id, f"Due now: {_items(due)}\nSend that back to order it." if due else "Nothing is due.")
+        elif command == "/reset":
+            self._queue(self._reset_cmd, chat_id, hh, arg)
         elif voice := msg.get("voice") or msg.get("audio"):
             self._queue(self._voice, chat_id, uid, hh, voice["file_id"])
         elif text and not command:
@@ -427,7 +446,10 @@ class Bot:
         bind_contextvars(user_id=uid, chat_id=(cb.get("message") or {}).get("chat", {}).get("id"))
         if hh := self.accounts.household_of(uid):
             bind_contextvars(household_id=hh.id)
-        log.info("button pressed", kind=kind if kind in ("allow", "remove", "now", "more", "join") else "pick")
+        log.info(
+            "button pressed",
+            kind=kind if kind in ("allow", "remove", "now", "more", "join", "reset", "reset_all") else "pick",
+        )
         if kind == "now":
             return self._now(cb, hh, arg)
         self.tg.answer(cb["id"])
@@ -441,6 +463,10 @@ class Bot:
                 self.tg.remove_buttons(msg["chat"]["id"], msg["message_id"])
         elif hh and kind == "more" and msg and arg.startswith(f"{hh.id}:"):
             self._queue(self._answer_others, msg["chat"]["id"], msg["message_id"], hh, arg.endswith(":y"))
+        elif hh and kind == "reset" and msg and arg.startswith(f"{hh.id}:"):
+            self._queue(self._reset_button, msg["chat"]["id"], msg["message_id"], hh, arg.removeprefix(f"{hh.id}:"))
+        elif hh and kind == "reset_all" and msg and arg == hh.id:
+            self._queue(self._reset_button, msg["chat"]["id"], msg["message_id"], hh, None)
         elif hh:
             self._pick(hh, data)
 
@@ -490,6 +516,10 @@ class Bot:
         hh = self.accounts.get(hh.id) or hh
         if r.clear_basket:
             self._clear(chat_id, hh)
+        if r.reset_all:
+            self._reset_all(chat_id, hh)
+        elif r.reset:
+            self._reset(chat_id, hh, r.reset)
         checks = self._change_basket(chat_id, hh, r.change) if r.change else []
         if r.add or checks:
             return self._add(chat_id, hh, r.add, "now" if r.now else "hold", address, checks)
@@ -499,7 +529,7 @@ class Bot:
             return self._order(chat_id, hh, [], "now")
         if r.show_basket or r.change or r.address:
             return self._show_basket(chat_id, hh)
-        if not (r.settings or r.clear_basket) and chat_id > 0:  # a group's chatter isn't for the bot
+        if not (r.settings or r.clear_basket or r.reset or r.reset_all) and chat_id > 0:  # group chatter isn't for bot
             self._say(chat_id, "I didn't catch any items.")
 
     def _saved_address(self, chat_id: int, hh: Household, r: Request) -> Address | None:
@@ -546,23 +576,77 @@ class Bot:
         else:
             self._say(chat_id, "The basket is empty.")
 
+    def _from_past(self, z: Zepto, name: str, live: list[Product], past: list[tuple[Choice, int]]) -> Choice | None:
+        live_variants = {p.variant for p in live}
+        tokens = normalize(name).split()
+        plausible = [
+            (choice, count)
+            for choice, count in past
+            if any(p.variant in live_variants for p in choice.sizes)
+            or any(same_product(choice.sizes[0], lp) for lp in live)
+            or (tokens and any(any(w.startswith(t) for w in normalize(choice.name).split()) for t in tokens))
+        ][:PICK_CANDIDATES]
+        if not plausible:
+            return None
+        for idx in self.decide.match_past(name, plausible):
+            choice, _ = plausible[idx]
+            usual = choice.sizes[0]
+            if live_usual := next((lp for lp in live if lp.variant == usual.variant), None):
+                usual = live_usual
+            elif isinstance(z.stock(usual), int):
+                usual = dataclasses.replace(usual, price=z.price(usual) or usual.price)
+            else:
+                continue
+            sizes = [usual]
+            seen = {usual.variant}
+            for p in [*(lp for lp in live if same_product(lp, usual)), *choice.sizes[1:]]:
+                if p.variant not in seen:
+                    seen.add(p.variant)
+                    sizes.append(p)
+            return Choice(choice.name, sizes)
+        return None
+
     def _add(
         self, chat_id: int, hh: Household, items: list[tuple[str, Qty]], when: str, address: tuple, checks=()
     ) -> None:
-        p = plan(items, hh.catalog())
-        found = []
+        catalog = hh.catalog()
+        p = plan(items, catalog)
+        found, auto_ready, auto_picked = [], [], {}
         if p.to_pick:
+            need_past = any(not catalog.is_reset(name) for name, _ in p.to_pick)
             with Zepto(hh.state_file) as z:
                 z.deliver_to(hh.address_id)
-                searched = [(name, qty, grouped(z.search(name), PICK_CANDIDATES)) for name, qty in p.to_pick]
+                past = _group_past(z.past_orders()) if need_past else []
+                searched = []
+                for name, qty in p.to_pick:
+                    if (key := catalog.lookup(name)) and catalog.choices(key):
+                        auto_ready.append((key, qty))
+                        continue
+                    live = z.search(name)
+                    if not catalog.is_reset(name) and past and (picked := self._from_past(z, name, live, past)):
+                        key = catalog.learn(name, picked, usual=picked.sizes[0])
+                        auto_ready.append((key, qty))
+                        auto_picked[key] = picked.sizes[0]
+                    else:
+                        searched.append((name, qty, grouped(live, PICK_CANDIDATES)))
             found = [(name, qty, self.decide.rank_picks(name, qty, cs, CARDS)) for name, qty, cs in searched]
+        ready_items = combine(p.ready, auto_ready)
         ready, checks = [], list(checks)
-        for key, qty in p.ready:
+        for key, qty in ready_items:
             if (usual := orders.unusual(hh, key, qty)) is not None:
                 checks.append(Check(key, qty, usual, False, []))
             else:
                 ready.append((key, qty))
-        log.info("list planned", ready=len(ready), to_pick=len(p.to_pick), unusual=len(checks))
+        log.info(
+            "list planned",
+            ready=len(ready),
+            from_past=len(auto_picked),
+            to_pick=len(found),
+            unusual=len(checks),
+        )
+        if auto_picked:
+            picked_text = ", ".join(f"{k} → {prod.label()}" for k, prod in auto_picked.items())
+            self._say(chat_id, f"Picked from past orders: {picked_text} (/reset to change)")
         for name, _, choices in found:
             if not choices:
                 log.info("item not found")
@@ -709,8 +793,10 @@ class Bot:
     def _settled(self, chat_id: int, hh: Household, picking: Picking) -> None:
         if picking.changed:
             self._change_basket(chat_id, hh, picking.changed, checked=True)
-        if picking.picked or picking.when == "now" or (hh.ledger().basket() and not picking.changed):
-            return self._order(chat_id, hh, picking.picked, picking.when, picking.address)
+        catalog = hh.catalog()
+        picked = [(k, q) for k, q in picking.picked if catalog.choices(k)]
+        if picked or picking.when == "now" or (hh.ledger().basket() and not picking.changed):
+            return self._order(chat_id, hh, picked, picking.when, picking.address)
         if picking.changed:
             return self._show_basket(chat_id, hh)
         self._say(chat_id, "Nothing left to order.")
@@ -720,6 +806,78 @@ class Bot:
         self._withdraw(hh)
         hh.ledger().set_basket([])
         self._say(chat_id, "Basket emptied.")
+
+    def _drop_from_basket(self, chat_id: int, hh: Household, keys: set[str]) -> None:
+        with self.lock:
+            changed_pick = False
+            for p in self.picking.values():
+                if p.household == hh.id:
+                    kept_picked = [(k, q) for k, q in p.picked if k not in keys]
+                    if len(kept_picked) != len(p.picked):
+                        p.picked = kept_picked
+                        changed_pick = True
+        if changed_pick:
+            self._save()
+        basket = hh.ledger().basket()
+        kept = [(k, q) for k, q in basket if k not in keys]
+        if len(kept) != len(basket):
+            hh.ledger().set_basket(kept)
+            if not kept:
+                self._unhold(hh)
+                self._withdraw(hh)
+            elif hh.ledger().offer():
+                self._show_basket(chat_id, hh)
+
+    def _reset_cmd(self, chat_id: int, hh: Household, arg: str) -> None:
+        arg = arg.strip()
+        if not arg:
+            saved = hh.catalog().saved()
+            if not saved:
+                return self._say(chat_id, "No saved products to reset.")
+            lines = [f"• {key} — {choice.sizes[0].label()}" for key, choice in saved]
+            buttons = [
+                (f"🔄 Reset {key}", data)
+                for key, _ in saved[:20]
+                if len((data := f"reset:{hh.id}:{key}").encode()) <= 64
+            ]
+            hint = "\n\nOr send /reset <item>." if len(buttons) < len(saved) else ""
+            if len(saved) > 1:
+                buttons.append(("🔄 Reset all", f"reset_all:{hh.id}"))
+            return self._say(chat_id, "Saved products (tap to reset):\n" + "\n".join(lines) + hint, buttons or None)
+        if normalize(arg) == "all":
+            return self._reset_all(chat_id, hh)
+        self._reset(chat_id, hh, [arg])
+
+    def _reset_button(self, chat_id: int, message_id: int, hh: Household, key: str | None) -> None:
+        self.tg.remove_buttons(chat_id, message_id)
+        if key is None:
+            self._reset_all(chat_id, hh)
+        else:
+            self._reset(chat_id, hh, [key])
+
+    def _reset(self, chat_id: int, hh: Household, names: list[str]) -> None:
+        catalog = hh.catalog()
+        done, missing = [], []
+        for name in names:
+            if key := catalog.reset(name):
+                if key not in done:
+                    done.append(key)
+            elif catalog.lookup(name) not in done:
+                missing.append(name)
+        if done:
+            self._drop_from_basket(chat_id, hh, set(done))
+            log.info("variants reset", count=len(done))
+            joined = ", ".join(f'"{k}"' for k in done)
+            self._say(chat_id, f"Reset {joined}. Next time you ask, I'll show you options to pick.")
+        for name in missing:
+            self._say(chat_id, f'No saved product for "{name}".')
+
+    def _reset_all(self, chat_id: int, hh: Household) -> None:
+        if not (done := hh.catalog().reset_all()):
+            return self._say(chat_id, "No saved products to reset.")
+        self._drop_from_basket(chat_id, hh, set(done))
+        log.info("variants reset", count=len(done), all=True)
+        self._say(chat_id, "Reset all saved products. Next time you ask for an item, I'll show you options to pick.")
 
     def _hold(self, chat_id: int, hh: Household, seconds: float) -> None:
         hh.ledger().set_hold(chat_id, datetime.now() + timedelta(seconds=seconds))

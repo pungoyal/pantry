@@ -415,3 +415,70 @@ def test_only_the_placed_order_is_confirmed(login_file, zepto):
 
 def test_reachable_needs_no_login(zepto):
     assert shop.reachable()
+
+
+def test_past_orders_ranks_variants_by_order_count_then_recency(login_file, zepto):
+    history = [
+        {
+            "id": "o4",
+            "formattedStatus": "CANCELLED",
+            "items": [{"productVariantId": "pv-cancel", "name": "Cancelled Milk", "packSize": "500 ml"}],
+        },
+        {
+            "id": "o3",
+            "formattedStatus": "DELIVERED",
+            "items": [
+                {"productVariantId": "pv-recent", "name": "Mother Dairy Milk", "packSize": "500 ml", "price": 3200},
+                {
+                    "productVariantId": "pv-usual",
+                    "name": "Amul Taaza Milk",
+                    "packSize": "1 pack (500 ml)",
+                    "price": 3000,
+                },
+            ],
+        },
+        {
+            "id": "o2",
+            "formattedStatus": "DELIVERED",
+            "items": [
+                {"productVariantId": "pv-usual", "name": "Amul Taaza Milk", "packSize": "500 ml"},
+                {"productVariantId": "pv-usual", "name": "Amul Taaza Milk", "packSize": "500 ml"},  # dup in same order
+                {"productVariantId": "pv-old", "name": "Old Milk", "packSize": "500 ml"},
+            ],
+        },
+    ]
+    zepto.list_order_history = lambda **_: {"orders": history}
+    with Zepto(login_file) as z:
+        past = z.past_orders()
+    assert [(p.variant, p.name, p.size, count) for p, count in past] == [
+        ("pv-usual", "Amul Taaza Milk", "500 ml", 2),
+        ("pv-recent", "Mother Dairy Milk", "500 ml", 1),
+        ("pv-old", "Old Milk", "500 ml", 1),
+    ]
+
+
+def test_past_orders_falls_back_to_get_order_details_and_stops_on_refusal(login_file, zepto):
+    zepto.list_order_history = lambda **_: {
+        "orders": [{"id": "o1", "formattedStatus": "DELIVERED"}, {"id": "o2", "formattedStatus": "DELIVERED"}]
+    }
+    details = {
+        "o1": {"items": [{"productVariantId": "pv-1", "productName": "Brown Bread", "formattedPacksize": "400 g"}]},
+        "o2": {"order": {"products": [{"productVariantId": "pv-1", "name": "Brown Bread", "packSize": "400 g"}]}},
+    }
+    zepto.get_order_details = lambda orderId: details[orderId]
+    with Zepto(login_file) as z:
+        past = z.past_orders()
+    assert [(p.variant, p.size, count) for p, count in past] == [("pv-1", "400 g", 2)]
+
+    # If get_order_details is refused, stop calling it after the first refusal and return [].
+    zepto.calls.clear()
+    zepto.refusals["get_order_details"] = "unknown tool"
+    with Zepto(login_file) as z:
+        assert z.past_orders() == []
+    assert sum(1 for name, _ in zepto.calls if name == "get_order_details") == 1
+
+
+def test_past_orders_fails_safe_on_transport_error(login_file, zepto, monkeypatch):
+    with Zepto(login_file) as z:
+        monkeypatch.setattr(z, "tool", lambda *a, **kw: (_ for _ in ()).throw(ShopError("down")))
+        assert z.past_orders() == []

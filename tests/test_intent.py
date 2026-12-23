@@ -10,6 +10,8 @@ EMPTY = {
     "add": [],
     "change": [],
     "settings": [],
+    "reset": [],
+    "reset_all": False,
     "show_basket": False,
     "clear_basket": False,
     "now": False,
@@ -62,6 +64,17 @@ def test_now_without_urgency_word_is_dropped():
 def test_an_address_must_be_quoted():
     assert grounded(EMPTY | {"address": "Work"}, "bread to work").address == "Work"
     assert not grounded(EMPTY | {"address": ""}, "bread").address
+
+
+def test_reset_and_reset_all_are_grounded():
+    reply = EMPTY | {
+        "reset": [{"said": "doodh", "name": "milk"}, {"said": "cheese", "name": "cheese"}],
+        "reset_all": True,
+    }
+    assert grounded(reply, "doodh ka variant reset karo") == Request(reset=["milk"], reset_all=True)
+    assert grounded(EMPTY | {"reset_all": True}, "re-pick all items") == Request(reset_all=True)
+    # Without a reset/forget/change word, reset_all is dropped.
+    assert grounded(EMPTY | {"reset_all": True}, "all good morning") == Request()
 
 
 def test_devanagari_and_indian_measures_ground_cleanly():
@@ -295,6 +308,26 @@ def test_match_address_requires_high_confidence_and_fails_safe():
     assert Decider("key", FakeClient()).match_address("office", []) is None
     assert Decider("key", FakeClient(answers=None)).match_address("office", ["Home", "Work"]) is None
     assert Decider("key", FakeClient(error=RuntimeError("down"))).match_address("office", ["Home", "Work"]) is None
+
+
+def test_match_past_filters_by_threshold_and_preserves_frequency_order():
+    candidates = [
+        (Choice("Amul Taaza Milk", [Product("Amul Taaza Milk", "500 ml", "/p/1")]), 8),
+        (Choice("Nestle Milkmaid", [Product("Nestle Milkmaid", "380 g", "/p/2")]), 3),
+        (Choice("Mother Dairy Milk", [Product("Mother Dairy Milk", "500 ml", "/p/3")]), 2),
+    ]
+    answers = {
+        "p0": SimpleNamespace(noul=0.95),
+        "p1": SimpleNamespace(noul=0.15),
+        "p2": SimpleNamespace(noul=0.70),
+    }
+    client = FakeClient(answers=answers)
+    assert Decider("key", client).match_past("milk", candidates) == [0, 2]
+    assert client.decided["model"] == DECISION_MODEL
+
+    assert Decider("key", FakeClient()).match_past("milk", []) == []
+    assert Decider("key", FakeClient(answers=None)).match_past("milk", candidates) == []
+    assert Decider("key", FakeClient(error=RuntimeError("down"))).match_past("milk", candidates) == []
 
 
 def test_google_genai_sdk_wire_contract():

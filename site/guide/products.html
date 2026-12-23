@@ -1,7 +1,13 @@
-<p class="intro">The first time you ask for something, you choose the exact product. Pantry remembers, so “milk” always means your milk.</p>
+<p class="intro">When you ask for something new, Pantry first checks your past Zepto orders to pick the variant you usually buy. If it isn’t there, you choose once from photos and Pantry remembers.</p>
+
+<h2>From your past orders</h2>
+<p>For an item you haven’t picked in Pantry yet, it looks through your recent Zepto orders and picks the variant you order most often, then tells you what it chose:</p>
+<div class="chat-demo">
+  <span class="chatline bot">Picked from past orders: milk → Toned Milk (500 ml) (/reset to change)</span>
+</div>
 
 <h2>Picking a product</h2>
-<p>For anything new, Pantry shows up to {{cards}} options from Zepto, each with a photo, its sizes and prices (with the price before discount struck through):</p>
+<p>If the item isn’t in your past orders (or after you reset it), Pantry shows up to {{cards}} options from Zepto, each with a photo, its sizes and prices (with the price before discount struck through):</p>
 <div class="chat-demo">
   <span class="chatline bot">Which “milk” (×1)?<span class="kb">Skip this item</span></span>
   <span class="chatline card">Toned Milk
@@ -17,7 +23,9 @@
 <h2>Remembered for next time</h2>
 <p>Your pick is saved for your whole family: the next time anyone says “milk”, it goes straight into the basket at your usual pack. And it understands that “doodh” and “milk” are the same thing.</p>
 <p>Saved picks are what Pantry uses to recognise your items and to estimate the basket total before an order.</p>
-<div class="callout warn"><span>✋</span><p>A pick can’t be changed from the chat yet. To get a different product, ask for it by a more specific name (“brown bread”), which counts as a new item.</p></div>
+
+<h2>Changing or resetting a product</h2>
+<p>Want a different brand or pack? Send <b>/reset</b> to tap the item you want to reset, <b>/reset milk</b> (or <b>/reset all</b>), or just say “reset milk”. Next time you ask for it, Pantry skips your past orders and shows you options to pick.</p>
 
 <h2>When something is out of stock</h2>
 <p>If your usual product is sold out, the item usually stays in your basket for next time, with the reason, and the rest is ordered. If another product is saved for the same item, Pantry asks before swapping:</p>
