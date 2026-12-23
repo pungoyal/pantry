@@ -21,7 +21,7 @@ from pathlib import Path
 SITE = Path(__file__).parent
 OUT = SITE / "_site"
 CODE = SITE.parent / "src" / "pantry"
-URL = "https://vaari-dev.github.io/pantry/"
+URL = "https://www.vaari.dev/pantry/"
 BOT = "pantry_butler_bot"
 ASSETS = ("style.css", "favicon.svg", "og.png")
 
