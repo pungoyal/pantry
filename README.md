@@ -25,5 +25,5 @@ Logs: Loki, `{service_name="pantry"}`; never message text.
 ## Develop
 
 ```sh
-uv sync && uv run ruff check . && uv run ruff format --check . && uv run pytest
+cargo fmt --check && cargo clippy --all-targets --all-features -- -D warnings && cargo test --all-features && python3 -m unittest discover -s site -p 'test_*.py'
 ```

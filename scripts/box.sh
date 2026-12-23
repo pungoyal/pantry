@@ -31,7 +31,7 @@ moving() {
   old=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$id" | sed -n 's/^TELEGRAM_BOT_TOKEN=//p')
   new=$(sed -n 's/^TELEGRAM_BOT_TOKEN=//p' .env)
   [ -n "$old" ] && [ "$old" != "$new" ] || return 0
-  OLD_TELEGRAM_BOT_TOKEN=$old compose run --rm --no-deps -e OLD_TELEGRAM_BOT_TOKEN pantry python -m pantry moved
+  OLD_TELEGRAM_BOT_TOKEN=$old compose run --rm --no-deps -e OLD_TELEGRAM_BOT_TOKEN pantry pantry moved
 }
 
 case "${1:?command}" in
@@ -45,7 +45,7 @@ case "${1:?command}" in
     docker image prune -f --filter "label=org.opencontainers.image.source=https://github.com/pungoyal/pantry" >/dev/null
     ;;
   check)
-    in_bot python -m pantry check
+    in_bot pantry check
     ;;
   logs)
     docker inspect -f 'health: {{.State.Health.Status}}, started {{.State.StartedAt}}' "$(compose ps -q pantry)"

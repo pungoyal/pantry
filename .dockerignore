@@ -1,6 +1,5 @@
 *
-!pyproject.toml
-!uv.lock
+!Cargo.toml
+!Cargo.lock
 !src/
-!docker/
-**/__pycache__
+src/pantry/
