@@ -441,8 +441,8 @@ class Decider(_Gemini):
             log.warning("address decision failed", error=type(e).__name__)
             return None
 
-    def match_past(self, asked: str, candidates: list[tuple[Choice, int]]) -> list[int]:
-        """Indices of previously ordered products that genuinely match `asked`, preserving frequency order.
+    def match_past(self, asked: str, candidates: list[tuple[str, int]]) -> list[int]:
+        """Indices of previously ordered product names that genuinely match `asked`, preserving frequency order.
         Fails safe to [] on error so the user is shown options instead of guessing."""
         if not candidates:
             return []
@@ -452,7 +452,7 @@ class Decider(_Gemini):
                 "type": "noul",
                 "instructions": (
                     f"Is this previously ordered product a genuine match for the grocery item the user asked for?\n"
-                    f"Product: {c.name} ({c.sizes[0].size or '1 pack'})"
+                    f"Product: {name}"
                 ),
                 "criteria": {
                     "true_description": (
@@ -467,7 +467,7 @@ class Decider(_Gemini):
                     ),
                 },
             }
-            for i, (c, _) in enumerate(candidates)
+            for i, (name, _) in enumerate(candidates)
         }
         try:
             reply = self._genai().decisions.create(

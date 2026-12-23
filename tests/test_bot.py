@@ -1361,7 +1361,7 @@ def test_new_item_selects_usual_variant_from_past_orders(bot, shop):
     amul_half = Product("Amul Taaza Milk", "500 ml", "https://shop.example/pn/amul/pvid/pv-500", "₹30", family="amul")
     amul_full = Product("Amul Taaza Milk", "1 l", "https://shop.example/pn/amul/pvid/pv-1000", "₹58", family="amul")
     mother = Product("Mother Dairy Milk", "500 ml", "https://shop.example/pn/md/pvid/pv-md", "₹32", family="md")
-    fake.past_orders = lambda **_: [(amul_half, 5), (mother, 2), (amul_full, 1)]
+    fake.past_orders = lambda **_: [("Amul Taaza Milk", 5), ("Mother Dairy Milk", 2)]
     fake.search = lambda query, limit=12: [amul_full, amul_half, mother]
     bot.decide.match_past = lambda asked, candidates: list(range(len(candidates)))
 
@@ -1378,9 +1378,10 @@ def test_new_item_selects_usual_variant_from_past_orders(bot, shop):
 
 def test_past_order_out_of_stock_falls_back_to_options(bot, shop):
     _, fake = shop
-    old_eggs = Product("Old Eggs", "6 pcs", "https://shop.example/pn/old/pvid/pv-old", "₹60")
-    fake.gone.add("Old Eggs")
-    fake.past_orders = lambda **_: [(old_eggs, 4)]
+    fake.past_orders = lambda **_: [("Old Eggs", 4)]
+    fake.search = lambda query, limit=12: (
+        [] if query == "Old Eggs" else [Product("Fresh Eggs", "6 pcs", "https://shop.example/eggs/1", "₹60")]
+    )
     bot.decide.match_past = lambda asked, candidates: [0]
 
     reads(bot, add=[("egg", 1)])
@@ -1443,7 +1444,7 @@ def test_natural_language_reset_and_order_shows_options_immediately(bot, shop):
 def test_reset_all_clears_local_preferences_and_allows_past_orders_next_time(bot, shop):
     hh, fake = shop
     amul = Product("Amul Taaza Milk", "500 ml", "https://shop.example/pn/amul/pvid/pv-500", "₹30")
-    fake.past_orders = lambda **_: [(amul, 6)]
+    fake.past_orders = lambda **_: [("Amul Taaza Milk", 6)]
     fake.search = lambda query, limit=12: [amul]
     bot.decide.match_past = lambda asked, candidates: [0]
 
@@ -1471,14 +1472,15 @@ def test_reset_all_clears_local_preferences_and_allows_past_orders_next_time(bot
     idle(bot)
 
 
-def test_past_order_not_in_search_results_checks_stock_and_selects(bot, shop):
+def test_past_order_not_in_initial_search_searches_by_past_name(bot, shop):
     hh, fake = shop
-    usual = Product("Akshayakalpa Organic Milk", "500 ml", "https://shop.example/pn/ak/pvid/pv-ak", "₹45")
-    fake.past_orders = lambda **_: [(usual, 8)]
-    fake.search = lambda query, limit=12: [
-        Product("Other Milk", "500 ml", "https://shop.example/pn/o/pvid/pv-o", "₹30")
-    ]
-    fake.price = lambda p: "₹48"
+    usual = Product("Akshayakalpa Organic Milk", "500 ml", "https://shop.example/pn/ak/pvid/pv-ak", "₹48")
+    fake.past_orders = lambda **_: [("Akshayakalpa Organic Milk", 8)]
+    fake.search = lambda query, limit=12: (
+        [usual]
+        if query == "Akshayakalpa Organic Milk"
+        else [Product("Other Milk", "500 ml", "https://shop.example/pn/o/pvid/pv-o", "₹30")]
+    )
     bot.decide.match_past = lambda asked, candidates: [0]
 
     reads(bot, add=[("organic milk", 1)])

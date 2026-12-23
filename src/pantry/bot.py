@@ -4,7 +4,6 @@ One worker thread runs the jobs, one at a time, so orders never overlap. /setup 
 and signs in on its own thread; the polling thread hands it the person's answers through `replies`.
 """
 
-import dataclasses
 import math
 import queue
 import re
@@ -23,7 +22,7 @@ from structlog.contextvars import bind_contextvars, bound_contextvars, clear_con
 
 from . import orders, store
 from .accounts import Accounts, Household
-from .catalog import QUANTITY, Choice, Product, Qty, combine, grouped, normalize, plan, same_product, shown
+from .catalog import QUANTITY, Choice, Product, Qty, combine, grouped, measure, normalize, plan, shown, size_of
 from .config import Config
 from .intent import Decider, Reader, Request
 from .shop import Address, Login, ShopError, Zepto
@@ -121,19 +120,8 @@ def _order_now(hh: Household) -> list[tuple[str, str]]:
     return [("🛒 Order now", f"now:{hh.id}")]
 
 
-def _group_past(past: list[tuple[Product, int]]) -> list[tuple[Choice, int]]:
-    """Groups past variants by product; first size is the most-ordered variant, list sorted by total orders."""
-    groups: list[list] = []
-    for idx, (p, count) in enumerate(past):
-        if same := next((g for g in groups if same_product(g[0].sizes[0], p)), None):
-            if all(p.variant != s.variant for s in same[0].sizes):
-                same[0].sizes.append(p)
-            same[1] += count
-        else:
-            name = QUANTITY.sub(" ", p.name).strip() or p.name
-            groups.append([Choice(name, [p]), count, idx])
-    groups.sort(key=lambda g: (-g[1], g[2]))
-    return [(c, total) for c, total, _ in groups]
+def _base_name(text: str) -> str:
+    return normalize(QUANTITY.sub(" ", text))
 
 
 class SetupStopped(Exception):
@@ -578,34 +566,35 @@ class Bot:
         else:
             self._say(chat_id, "The basket is empty.")
 
-    def _from_past(self, z: Zepto, name: str, live: list[Product], past: list[tuple[Choice, int]]) -> Choice | None:
-        live_variants = {p.variant for p in live}
+    def _from_past(self, z: Zepto, name: str, live: list[Product], past: list[tuple[str, int]]) -> Choice | None:
+        live_bases = {_base_name(lp.name) for lp in live}
         tokens = normalize(name).split()
         plausible = [
-            (choice, count)
-            for choice, count in past
-            if any(p.variant in live_variants for p in choice.sizes)
-            or any(same_product(choice.sizes[0], lp) for lp in live)
-            or (tokens and any(any(w.startswith(t) for w in normalize(choice.name).split()) for t in tokens))
+            (past_name, count)
+            for past_name, count in past
+            if _base_name(past_name) in live_bases
+            or (tokens and any(any(w.startswith(t) for w in normalize(past_name).split()) for t in tokens))
         ][:PICK_CANDIDATES]
         if not plausible:
             return None
         for idx in self.decide.match_past(name, plausible):
-            choice, _ = plausible[idx]
-            usual = choice.sizes[0]
-            if live_usual := next((lp for lp in live if lp.variant == usual.variant), None):
-                usual = live_usual
-            elif isinstance(z.stock(usual), int):
-                usual = dataclasses.replace(usual, price=z.price(usual) or usual.price)
-            else:
+            past_name, _ = plausible[idx]
+            base = _base_name(past_name)
+            base_words = set(base.split())
+            hits = [lp for lp in live if _base_name(lp.name) == base]
+            if not hits:
+                found = z.search(past_name)
+                hits = [lp for lp in found if _base_name(lp.name) == base] or [
+                    lp
+                    for lp in found
+                    if (w := set(_base_name(lp.name).split())) and (base_words <= w or w <= base_words)
+                ]
+            if not hits:
                 continue
-            sizes = [usual]
-            seen = {usual.variant}
-            for p in [*(lp for lp in live if same_product(lp, usual)), *choice.sizes[1:]]:
-                if p.variant not in seen:
-                    seen.add(p.variant)
-                    sizes.append(p)
-            return Choice(choice.name, sizes)
+            choice = grouped(hits, 1)[0]
+            if want := measure(past_name):
+                choice.sizes.sort(key=lambda p: size_of(p) != want)
+            return choice
         return None
 
     def _add(
@@ -625,7 +614,7 @@ class Bot:
             need_past = any(name not in skip_past for name, _ in p.to_pick)
             with Zepto(hh.state_file) as z:
                 z.deliver_to(hh.address_id)
-                past = _group_past(z.past_orders()) if need_past else []
+                past = z.past_orders() if need_past else []
                 searched = []
                 for name, qty in p.to_pick:
                     if (key := catalog.lookup(name)) and catalog.choices(key):
