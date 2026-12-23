@@ -23,7 +23,7 @@ jobs:
 
   image:  # builds while checks run; deploy needs both
     timeout-minutes: 30
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-26.04-arm
     permissions:
       contents: read
       packages: write
@@ -53,7 +53,7 @@ jobs:
   deploy:
     needs: [checks, image]
     timeout-minutes: 30  # pull, a 10 minute stop, 6 minutes of health checks
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-26.04-arm
     environment: oracle-cloud
     permissions:
       contents: read
