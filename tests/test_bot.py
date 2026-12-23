@@ -1441,7 +1441,14 @@ def test_reset_all_command_and_missing_item(bot, shop):
     hh, _ = shop
     bot._on_message(message("/reset cheese"))
     sent(bot, 'No saved product for "cheese".')
-    bot._on_message(message("/reset all"))
+    bot._on_message(message("/reset"))
+    buttons = said(bot, "Saved products (tap to reset):")
+    idle(bot)
+    reset_all_btn = next(data for label, data in buttons if label == "🔄 Reset all")
+    msg_id = len(bot.tg.sent)
+    bot._on_button(
+        {"id": "q", "from": {"id": NEW}, "data": reset_all_btn, "message": {"chat": {"id": NEW}, "message_id": msg_id}}
+    )
     sent(bot, "Reset all saved products.")
     idle(bot)
     assert hh.catalog().saved() == []

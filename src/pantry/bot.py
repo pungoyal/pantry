@@ -466,7 +466,7 @@ class Bot:
         elif hh and kind == "reset" and msg and arg.startswith(f"{hh.id}:"):
             self._queue(self._reset_button, msg["chat"]["id"], msg["message_id"], hh, arg.removeprefix(f"{hh.id}:"))
         elif hh and kind == "reset_all" and msg and arg == hh.id:
-            self._queue(self._reset_button, msg["chat"]["id"], msg["message_id"], hh, None)
+            self._queue(self._reset_button, msg["chat"]["id"], msg["message_id"], hh, "")
         elif hh:
             self._pick(hh, data)
 
@@ -848,9 +848,9 @@ class Bot:
             return self._reset_all(chat_id, hh)
         self._reset(chat_id, hh, [arg])
 
-    def _reset_button(self, chat_id: int, message_id: int, hh: Household, key: str | None) -> None:
+    def _reset_button(self, chat_id: int, message_id: int, hh: Household, key: str) -> None:
         self.tg.remove_buttons(chat_id, message_id)
-        if key is None:
+        if not key:
             self._reset_all(chat_id, hh)
         else:
             self._reset(chat_id, hh, [key])
