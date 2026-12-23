@@ -9,7 +9,7 @@ dependencies = ["structlog>=25"]
 runtime = [
   "google-genai==3.12.0",
   "faster-whisper==1.2.1",
-  "av>=13,<14",  # faster-whisper passes an option that av 14 removed
+  "av>=19,<20",  # faster-whisper passes an option that av 14 removed
 ]
 
 [dependency-groups]
