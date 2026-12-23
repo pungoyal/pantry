@@ -84,9 +84,9 @@ def rupees(text: str) -> float | None:
 
 
 def normalize(text: str) -> str:
-    """ "Mummy's Home!" -> "mummy s home"; keeps Indic scripts (including combining marks)."""
+    """ "Mummy's Home!" -> "mummy s home"; keeps letters, digits, and Indic combining marks."""
     clean = unicodedata.normalize("NFC", text).casefold()
-    return " ".join(re.sub(r"[^\w\u0900-\u0d7f]+", " ", clean).replace("_", " ").split())
+    return " ".join("".join(ch if unicodedata.category(ch)[0] in "LNM" else " " for ch in clean).split())
 
 
 def size_of(p: Product) -> tuple[int, str] | None:

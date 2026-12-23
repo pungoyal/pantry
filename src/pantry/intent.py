@@ -17,10 +17,17 @@ GROUP_THRESHOLD = 0.20  # conservative: prefer passing borderline group messages
 ADDRESS_CONFIDENCE = 0.90  # strict: never route groceries to a guessed address
 DECISION_TIMEOUT = 5.0
 
-NOW = re.compile(r"\b(now|abhi|turant|jaldi|immediately|asap|urgent|foran|fatafat|right\s+away)\b|अभी|तुरंत|जल्दी|फौरन")
+_LETTER = r"a-z\u0900-\u0d7f"
+NOW = re.compile(
+    rf"(?<![{_LETTER}])"
+    r"(now|abhi|turant|jaldi|immediately|asap|urgent|foran|fatafat|right\s+away|अभी|तुरंत|जल्दी|फौरन)"
+    rf"(?![{_LETTER}])"
+)
 UNIT_WORDS = {
-    "ml": re.compile(r"(?<![a-z])(ml|l|ltrs?|litres?|liters?)(?![a-z])|लीटर|लिटर|एमएल"),
-    "g": re.compile(r"(?<![a-z])(mg|g|gms?|grams?|kgs?|kilos?|kilograms?|pao|paav)(?![a-z])|किलो|ग्राम|पाव"),
+    "ml": re.compile(rf"(?<![{_LETTER}])(ml|l|ltrs?|litres?|liters?|लीटर|लिटर|एमएल)(?![{_LETTER}])"),
+    "g": re.compile(
+        rf"(?<![{_LETTER}])(mg|g|gms?|grams?|kgs?|kilos?|kilograms?|pao|paav|किलो|ग्राम|पाव)(?![{_LETTER}])"
+    ),
 }
 PROMPT = """You read messages sent to a grocery ordering bot by an Indian household, typed or \
 transcribed from a voice note, in English, Hinglish (Hindi in Latin script mixed with English), or Hindi. \
@@ -159,7 +166,7 @@ def grounded(reply: dict, text: str) -> Request:
     )
 
 
-def _make_client(api_key: str):
+def _make_client(api_key: str, *, timeout_ms: int = 20_000, attempts: int = 3):
     from google import genai
     from google.genai import types
 
@@ -167,25 +174,28 @@ def _make_client(api_key: str):
         api_key=api_key,
         http_options=types.HttpOptions(
             api_version="v1beta",
-            timeout=20_000,
-            retry_options=types.HttpRetryOptions(attempts=3),
+            timeout=timeout_ms,
+            retry_options=types.HttpRetryOptions(attempts=attempts),
         ),
     )
 
 
 def check(api_key: str, client=None) -> None:
-    """Verifies the Gemini API key and configured models without spending generation tokens."""
+    """Verifies the Gemini API key and configured model without spending generation tokens."""
     c = client or _make_client(api_key)
     c.models.get(model=MODEL)
 
 
 class _Gemini:
+    _timeout_ms = 20_000
+    _attempts = 3
+
     def __init__(self, api_key: str, client=None):
         self._key, self._client = api_key, client
 
     def _genai(self):
         if self._client is None:
-            self._client = _make_client(self._key)
+            self._client = _make_client(self._key, timeout_ms=self._timeout_ms, attempts=self._attempts)
         return self._client
 
 
@@ -242,6 +252,9 @@ class Reader(_Gemini):
 
 class Decider(_Gemini):
     """Fast, zero-output-token closed-set decisions via Gemini Decisions API. Every method fails safe."""
+
+    _timeout_ms = int(DECISION_TIMEOUT * 1000)
+    _attempts = 1  # fail-safe optional calls must never retry and stall the single worker thread
 
     def is_for_bot(self, text: str, vocabulary: list[str], basket: list[str]) -> bool:
         """Group-chat gate: True if the message may be for the grocery bot; fails open on errors."""
@@ -353,8 +366,9 @@ class Decider(_Gemini):
                     "address": {
                         "type": "choice",
                         "instructions": (
-                            "Which saved address label clearly refers to the same place the user named? "
-                            "Pick 'none' if unsure or ambiguous."
+                            "Which saved address label is a clear synonym or translation of the location named by the "
+                            "user (e.g. 'office' -> 'Work', 'ghar' -> 'Home')? Pick 'none' if the user named a "
+                            "different or qualified place (e.g. \"mummy's home\" vs 'Home'), or if unsure or ambiguous."
                         ),
                         "criteria": criteria,
                     }

@@ -11,6 +11,7 @@ import secrets
 import signal
 import threading
 import time
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -475,7 +476,7 @@ class Bot:
     def _handle(self, chat_id: int, uid: int, hh: Household, text: str) -> None:
         words = hh.catalog().words()
         basket = [key for key, _ in hh.ledger().basket()]
-        if chat_id < 0 and not self.decide.is_for_bot(text, words, basket):
+        if chat_id < 0 and not hh.ledger().hold() and not self.decide.is_for_bot(text, words, basket):
             return
         r = self.read(text, words, basket)
         address = ()
@@ -508,9 +509,11 @@ class Bot:
         with Zepto(hh.state_file) as z:
             saved = z.addresses()
         found = [a for a in saved if a.label and f" {normalize(r.address)} " in f" {normalize(a.label)} "]
-        if len(found) != 1:
+        if not found:
             labeled = [a for a in saved if a.label]
-            if (idx := self.decide.match_address(r.address, [a.label for a in labeled])) is not None:
+            counts = Counter(normalize(a.label) for a in labeled)
+            idx = self.decide.match_address(r.address, [a.label for a in labeled])
+            if idx is not None and counts[normalize(labeled[idx].label)] == 1:
                 found = [labeled[idx]]
         log.info("address matched", matches=len(found), saved=len(saved))
         if len(found) != 1:

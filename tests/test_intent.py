@@ -70,20 +70,28 @@ def test_devanagari_and_indian_measures_ground_cleanly():
             item("दो दूध", "milk", 2),
             item("पनीर", "paneer", 1, ("आधा किलो", 0.5, "kg")),
             item("दही", "curd", 1, ("एक पाव", 250, "g")),
+            item("लस्सी", "lassi", 1, ("1 लीटर", 1, "l")),
+            item("तेल", "oil", 1, ("500 एमएल", 500, "ml")),
             item("atta", "atta", 1, ("dedh kilo", 1.5, "kg")),
             item("mirchi", "chilli", 1, ("pao", 250, "g")),
+            item("दीपावली", "diya", 1, ("दीपावली", 250, "g")),  # 'पाव' inside a word is not a weight unit
         ],
+        "address": "ऑफिस",
         "now": True,
     }
-    text = "दो दूध, आधा किलो पनीर, एक पाव दही, dedh kilo atta, pao mirchi तुरंत"
+    text = "दो दूध। आधा किलो पनीर। एक पाव दही, 1 लीटर लस्सी, 500 एमएल तेल, dedh kilo atta, pao mirchi, दीपावली ऑफिस तुरंत।"
     assert grounded(reply, text) == Request(
         add=[
             ("milk", 2),
             ("paneer", "500 g"),
             ("curd", "250 g"),
+            ("lassi", "1 l"),
+            ("oil", "500 ml"),
             ("atta", "1.5 kg"),
             ("chilli", "250 g"),
+            ("diya", 1),
         ],
+        address="ऑफिस",
         now=True,
     )
 
@@ -166,8 +174,39 @@ def test_gemini_reads_with_the_households_words_and_basket():
 def test_a_blocked_or_truncated_reply_is_not_a_reading():
     with pytest.raises(ValueError, match="SAFETY"):
         Reader("key", FakeClient(EMPTY, finish="SAFETY"))("2 milk", [], [])
+    with pytest.raises(ValueError, match="MAX_TOKENS"):
+        Reader("key", FakeClient(EMPTY, finish="MAX_TOKENS"))("2 milk", [], [])
     with pytest.raises(ValueError, match="empty"):
         Reader("key", FakeClient(None, finish="STOP"))("2 milk", [], [])
+
+    no_cand = SimpleNamespace(
+        models=SimpleNamespace(generate_content=lambda **_: SimpleNamespace(candidates=[], text="{}"))
+    )
+    with pytest.raises(ValueError, match="no candidate"):
+        Reader("key", no_cand)("2 milk", [], [])
+
+    bad_json = SimpleNamespace(
+        models=SimpleNamespace(
+            generate_content=lambda **_: SimpleNamespace(
+                candidates=[SimpleNamespace(finish_reason=SimpleNamespace(value="STOP"))],
+                text="not json",
+                usage_metadata=None,
+            )
+        )
+    )
+    with pytest.raises(json.JSONDecodeError):
+        Reader("key", bad_json)("2 milk", [], [])
+
+    no_usage = SimpleNamespace(
+        models=SimpleNamespace(
+            generate_content=lambda **_: SimpleNamespace(
+                candidates=[SimpleNamespace(finish_reason=SimpleNamespace(value="STOP"))],
+                text=json.dumps(EMPTY),
+                usage_metadata=None,
+            )
+        )
+    )
+    assert Reader("key", no_usage)("hi", [], []) == Request()
 
 
 def test_check_verifies_the_configured_model():
@@ -182,6 +221,12 @@ def test_config_accepts_gemini_or_google_api_key(monkeypatch):
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "tok")
     monkeypatch.setenv("TELEGRAM_ADMIN_ID", "1")
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    with pytest.raises(SystemExit, match="GEMINI_API_KEY"):
+        config.load()
+    monkeypatch.setenv("GEMINI_API_KEY", "   ")
+    with pytest.raises(SystemExit, match="GEMINI_API_KEY"):
+        config.load()
     monkeypatch.setenv("GOOGLE_API_KEY", "gkey")
     assert config.load().gemini_api_key == "gkey"
     monkeypatch.setenv("GEMINI_API_KEY", "gemkey")
@@ -189,15 +234,17 @@ def test_config_accepts_gemini_or_google_api_key(monkeypatch):
 
 
 def test_group_gate_filters_chatter_and_fails_open():
-    chatter = FakeClient(answers={"for_bot": SimpleNamespace(noul=0.05, confidence=0.95)})
-    assert not Decider("key", chatter).is_for_bot("good morning", ["milk"], [])
-    assert chatter.decided["model"] == DECISION_MODEL
+    assert Decider._attempts == 1
+    below = FakeClient(answers={"for_bot": SimpleNamespace(noul=0.199, confidence=0.801)})
+    assert not Decider("key", below).is_for_bot("good morning", ["milk"], [])
+    assert below.decided["model"] == DECISION_MODEL
 
-    order = FakeClient(answers={"for_bot": SimpleNamespace(noul=0.35, confidence=0.65)})
-    assert Decider("key", order).is_for_bot("doodh bhej do", ["milk"], [])
+    at_threshold = FakeClient(answers={"for_bot": SimpleNamespace(noul=0.20, confidence=0.80)})
+    assert Decider("key", at_threshold).is_for_bot("doodh bhej do", ["milk"], [])
 
-    broken = FakeClient(error=RuntimeError("timeout"))
-    assert Decider("key", broken).is_for_bot("2 bread", ["bread"], [])
+    assert Decider("key", FakeClient(answers=None)).is_for_bot("hi", [], [])
+    assert Decider("key", FakeClient(answers={})).is_for_bot("hi", [], [])
+    assert Decider("key", FakeClient(error=RuntimeError("timeout"))).is_for_bot("2 bread", ["bread"], [])
 
 
 def test_rank_picks_reorders_candidates_and_falls_back_safely():
@@ -210,10 +257,9 @@ def test_rank_picks_reorders_candidates_and_falls_back_safely():
     ]
     answers = {
         "c0": SimpleNamespace(score=0.1),
-        "c1": SimpleNamespace(score=0.2),
         "c2": SimpleNamespace(score=2.9),
         "c3": SimpleNamespace(score=2.7),
-        "c4": SimpleNamespace(score=2.9),
+        "c4": SimpleNamespace(score=2.9),  # partial answers: c1 missing -> ranked last
     }
     client = FakeClient(answers=answers)
     ranked = Decider("key", client).rank_picks("egg", 1, choices, 3)
@@ -226,22 +272,96 @@ def test_rank_picks_reorders_candidates_and_falls_back_safely():
     assert Decider("key", idle).rank_picks("egg", 1, choices[:3], 4) == choices[:3]
     assert idle.decided is None
 
-    # Fails safe to Zepto's original order on error.
-    broken = FakeClient(error=RuntimeError("down"))
-    assert Decider("key", broken).rank_picks("egg", 1, choices, 3) == choices[:3]
+    # Fails safe to Zepto's original order on empty answers or error.
+    assert Decider("key", FakeClient(answers=None)).rank_picks("egg", 1, choices, 3) == choices[:3]
+    assert Decider("key", FakeClient(error=RuntimeError("down"))).rank_picks("egg", 1, choices, 3) == choices[:3]
 
 
 def test_match_address_requires_high_confidence_and_fails_safe():
-    sure = FakeClient(answers={"address": SimpleNamespace(choice="a1", confidence=0.95)})
+    sure = FakeClient(answers={"address": SimpleNamespace(choice="a1", confidence=0.90)})
     assert Decider("key", sure).match_address("office", ["Home", "Work"]) == 1
     assert sure.decided["model"] == DECISION_MODEL
     assert set(sure.decided["questions"]["address"]["criteria"]) == {"a0", "a1", "none"}
 
-    unsure = FakeClient(answers={"address": SimpleNamespace(choice="a1", confidence=0.72)})
-    assert Decider("key", unsure).match_address("place", ["Home", "Work"]) is None
+    below = FakeClient(answers={"address": SimpleNamespace(choice="a1", confidence=0.899)})
+    assert Decider("key", below).match_address("place", ["Home", "Work"]) is None
 
     none_picked = FakeClient(answers={"address": SimpleNamespace(choice="none", confidence=0.98)})
     assert Decider("key", none_picked).match_address("mom", ["Home", "Work"]) is None
 
-    broken = FakeClient(error=RuntimeError("down"))
-    assert Decider("key", broken).match_address("office", ["Home", "Work"]) is None
+    out_of_bounds = FakeClient(answers={"address": SimpleNamespace(choice="a99", confidence=0.99)})
+    assert Decider("key", out_of_bounds).match_address("office", ["Home", "Work"]) is None
+
+    assert Decider("key", FakeClient()).match_address("office", []) is None
+    assert Decider("key", FakeClient(answers=None)).match_address("office", ["Home", "Work"]) is None
+    assert Decider("key", FakeClient(error=RuntimeError("down"))).match_address("office", ["Home", "Work"]) is None
+
+
+def test_google_genai_sdk_wire_contract():
+    genai = pytest.importorskip("google.genai")
+    httpx2 = pytest.importorskip("httpx2")
+    from google.genai import types
+
+    hits = []
+    decision_replies = iter(
+        [
+            httpx2.Response(200, json={"answers": {"for_bot": {"type": "noul", "noul": 0.05, "confidence": 0.95}}}),
+            httpx2.Response(
+                200,
+                json={
+                    "answers": {
+                        "c0": {"type": "score", "score": 0.2, "confidence": 0.9, "probabilities": {}, "legend": {}},
+                        "c1": {"type": "score", "score": 2.8, "confidence": 0.9, "probabilities": {}, "legend": {}},
+                    }
+                },
+            ),
+            httpx2.Response(
+                200,
+                json={
+                    "answers": {"address": {"type": "choice", "choice": "a1", "confidence": 0.96, "probabilities": {}}}
+                },
+            ),
+            httpx2.Response(503, json={"error": {"code": 503, "message": "unavailable"}}),
+        ]
+    )
+
+    def handler(req):
+        hits.append((req.method, req.url.path))
+        if req.url.path == f"/v1beta/models/{MODEL}":
+            return httpx2.Response(200, json={"name": f"models/{MODEL}"})
+        if req.url.path == f"/v1beta/models/{MODEL}:generateContent":
+            payload = EMPTY | {"add": [item("anda", "egg", 2)]}
+            return httpx2.Response(
+                200,
+                json={
+                    "candidates": [
+                        {"content": {"role": "model", "parts": [{"text": json.dumps(payload)}]}, "finishReason": "STOP"}
+                    ],
+                    "usageMetadata": {"promptTokenCount": 12, "candidatesTokenCount": 8, "thoughtsTokenCount": 2},
+                },
+            )
+        if req.url.path == "/v1beta/decisions":
+            return next(decision_replies)
+        raise AssertionError(req.url)
+
+    def make_client(attempts):
+        return genai.Client(
+            api_key="test-key",
+            http_options=types.HttpOptions(
+                api_version="v1beta",
+                timeout=5_000,
+                retry_options=types.HttpRetryOptions(attempts=attempts),
+                httpx_client=httpx2.Client(transport=httpx2.MockTransport(handler)),
+            ),
+        )
+
+    check("test-key", make_client(1))
+    assert Reader("test-key", make_client(1))("do anda", ["egg (anda)"], []) == Request(add=[("egg", 2)])
+
+    decider = Decider("test-key", make_client(Decider._attempts))
+    assert not decider.is_for_bot("good morning", ["egg"], [])
+    picks = [Choice("Cake", [Product("Cake", "200 g", "/1")]), Choice("Eggs", [Product("Eggs", "6 pcs", "/2")])]
+    assert [c.name for c in decider.rank_picks("egg", 1, picks, 1)] == ["Eggs"]
+    assert decider.match_address("office", ["Home", "Work"]) == 1
+    assert decider.is_for_bot("milk", ["milk"], []) is True  # 503 fails open in 1 attempt, no retries
+    assert hits.count(("POST", "/v1beta/decisions")) == 4

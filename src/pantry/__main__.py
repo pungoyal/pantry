@@ -1,5 +1,5 @@
 """python -m pantry            run the bot
-python -m pantry check      self-check; fails only if the shop is unreachable
+python -m pantry check      self-check; fails if the shop or Gemini API is unreachable
 python -m pantry moved      the bot on OLD_TELEGRAM_BOT_TOKEN tells everyone where this one is
 """
 

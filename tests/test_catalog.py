@@ -32,6 +32,7 @@ def test_normalize_keeps_indic_scripts():
 
     assert normalize("Mummy's Home!") == "mummy s home"
     assert normalize("2 दूध, आधा किलो पनीर!") == "2 दूध आधा किलो पनीर"
+    assert normalize("दो दूध। ब्रेड ऑफिस॥") == "दो दूध ब्रेड ऑफिस"
 
 
 def test_plan_splits_ready_and_to_pick(catalog):

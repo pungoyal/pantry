@@ -8,7 +8,7 @@ on:
         description: What to do
         type: choice
         options:
-          - check            # the shop, each account's login and address
+          - check            # the shop, Gemini API, and each account's login and address
           - logs             # the bot's recent log lines and health
           - remove           # stop the bot and delete everything on the box, data included
       confirm:
