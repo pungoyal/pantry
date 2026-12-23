@@ -1,0 +1,33 @@
+[package]
+name = "pantry"
+version = "0.1.0"
+edition = "2024"
+description = "Pantry: groceries from a Telegram voice note"
+
+[features]
+default = []
+whisper = ["dep:whisper-rs"]
+
+[dependencies]
+base64 = "0.23"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+fs4 = "1"
+hex = "0.4"
+indexmap = { version = "2", features = ["serde"] }
+rand = "0.10"
+regex = "1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.11"
+signal-hook = "0.4"
+tempfile = "3"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "registry"] }
+unicode-general-category = "1"
+unicode-normalization = "0.1"
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip", "json"] }
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+whisper-rs = { version = "0.16", optional = true }
