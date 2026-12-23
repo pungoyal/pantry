@@ -18,10 +18,11 @@ COPY Cargo.toml Cargo.lock ./
 # Build dependencies first so code-only changes reuse compiled crates (including whisper.cpp).
 RUN mkdir src && printf 'fn main() {}\n' > src/main.rs && : > src/lib.rs \
  && cargo build --release --locked --features whisper \
- && rm -rf src target/release/pantry target/release/deps/pantry* target/release/deps/libpantry* target/release/.fingerprint/pantry-*
+ && rm -rf src target/release/pantry* target/release/libpantry* target/release/deps/*pantry* target/release/build/pantry target/release/.fingerprint/pantry-*
 
 COPY src ./src
-RUN cargo build --release --locked --features whisper
+RUN touch src/lib.rs src/main.rs \
+ && cargo build --release --locked --features whisper
 
 FROM debian:trixie-slim
 
