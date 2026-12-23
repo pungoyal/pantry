@@ -359,6 +359,15 @@ def test_google_genai_sdk_wire_contract():
                     "answers": {"address": {"type": "choice", "choice": "a1", "confidence": 0.96, "probabilities": {}}}
                 },
             ),
+            httpx2.Response(
+                200,
+                json={
+                    "answers": {
+                        "p0": {"type": "noul", "noul": 0.95, "confidence": 0.95},
+                        "p1": {"type": "noul", "noul": 0.15, "confidence": 0.95},
+                    }
+                },
+            ),
             httpx2.Response(503, json={"error": {"code": 503, "message": "unavailable"}}),
         ]
     )
@@ -401,5 +410,6 @@ def test_google_genai_sdk_wire_contract():
     picks = [Choice("Cake", [Product("Cake", "200 g", "/1")]), Choice("Eggs", [Product("Eggs", "6 pcs", "/2")])]
     assert [c.name for c in decider.rank_picks("egg", 1, picks, 1)] == ["Eggs"]
     assert decider.match_address("office", ["Home", "Work"]) == 1
+    assert decider.match_past("milk", [("Amul Milk", 5), ("Milkshake", 2)]) == [0]
     assert decider.is_for_bot("milk", ["milk"], []) is True  # 503 fails open in 1 attempt, no retries
-    assert hits.count(("POST", "/v1beta/decisions")) == 4
+    assert hits.count(("POST", "/v1beta/decisions")) == 5

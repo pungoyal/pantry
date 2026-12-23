@@ -1,10 +1,19 @@
 name: Image
 
-# A PR that changes what goes into the image proves it still builds. Code-only PRs skip this:
-# the deploy builds the image anyway, and main can't read caches written by PR branches.
+# A PR that changes what goes into the image proves it still builds and passes the runtime SDK
+# wire contract. Other code-only PRs skip this: the deploy builds the image anyway, and main
+# can't read caches written by PR branches.
 on:
   pull_request:
-    paths: [Dockerfile, .dockerignore, pyproject.toml, uv.lock, 'docker/**', .github/workflows/image.yml]
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - pyproject.toml
+      - uv.lock
+      - 'docker/**'
+      - src/pantry/intent.py
+      - tests/test_intent.py
+      - .github/workflows/image.yml
 
 permissions:
   contents: read
@@ -28,3 +37,17 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
           provenance: false
+
+  wire-contract:
+    timeout-minutes: 10
+    runs-on: ubuntu-26.04-arm
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: 0.14.0  # same as the Dockerfile
+      - name: Google GenAI SDK wire contract
+        run: |
+          out=$(uv run --locked --extra runtime pytest -q -ra tests/test_intent.py -k test_google_genai_sdk_wire_contract)
+          echo "$out"
+          echo "$out" | grep -q "1 passed"
