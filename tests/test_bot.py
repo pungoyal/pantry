@@ -282,6 +282,7 @@ def test_reaching_the_minimum_waits_then_places(bot, shop, monkeypatch):
     bot._on_message(message("2 bread"))
     assert said(bot, "⏳ I'll order this") == botmod._order_now(hh)
     sent(bot, "⏳ I'll order this", having="Total ₹120")
+    idle(bot)
     offer = hh.ledger().offer()
     said(bot, "✅ Ordered")
     assert placed(hh) == [[["bread", 2]]]
