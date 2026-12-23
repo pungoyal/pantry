@@ -26,7 +26,7 @@ NOW = re.compile(
 )
 RESET_WORDS = re.compile(
     rf"(?<![{_LETTER}])"
-    r"(reset|forget|clear|change|switch|re-?pick|badal\w*|bhool\w*|hata\w*|रीसेट|भूल\w*|बदल\w*|हटा\w*)"
+    r"(reset|forget|clear|change|switch|re\s?pick|badal\w*|bhool\w*|hata\w*|रीसेट|भूल\w*|बदल\w*|हटा\w*)"
     rf"(?![{_LETTER}])"
 )
 UNIT_WORDS = {
@@ -458,8 +458,10 @@ class Decider(_Gemini):
                         "e.g. fresh milk for 'milk', white/brown eggs for 'egg', whole wheat atta for 'atta')."
                     ),
                     "false_description": (
-                        "A different product, flavoured drink, snack, dessert, condiment, or loosely related item "
-                        "(e.g. condensed milk or milkshake for 'milk', eggless cake or egg noodles for 'egg')."
+                        "A different product, flavoured drink, snack, dessert, condiment, loosely related item "
+                        "(e.g. condensed milk or milkshake for 'milk', eggless cake or egg noodles for 'egg'), "
+                        "or a different brand, variety, or qualifier than specified (e.g. white bread for "
+                        "'brown bread', toned milk for 'cow milk', or a different brand when one is named)."
                     ),
                 },
             }

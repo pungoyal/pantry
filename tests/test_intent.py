@@ -72,6 +72,7 @@ def test_reset_and_reset_all_are_grounded():
         "reset_all": True,
     }
     assert grounded(reply, "doodh ka variant reset karo") == Request(reset=["milk"], reset_all=True)
+    assert grounded(EMPTY | {"reset_all": True}, "re-pick all items") == Request(reset_all=True)
     # Without a reset/forget/change word, reset_all is dropped.
     assert grounded(EMPTY | {"reset_all": True}, "all good morning") == Request()
 

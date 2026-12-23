@@ -476,3 +476,9 @@ def test_past_orders_falls_back_to_get_order_details_and_stops_on_refusal(login_
     with Zepto(login_file) as z:
         assert z.past_orders() == []
     assert sum(1 for name, _ in zepto.calls if name == "get_order_details") == 1
+
+
+def test_past_orders_fails_safe_on_transport_error(login_file, zepto, monkeypatch):
+    with Zepto(login_file) as z:
+        monkeypatch.setattr(z, "tool", lambda *a, **kw: (_ for _ in ()).throw(ShopError("down")))
+        assert z.past_orders() == []

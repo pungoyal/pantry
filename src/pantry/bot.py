@@ -793,8 +793,10 @@ class Bot:
     def _settled(self, chat_id: int, hh: Household, picking: Picking) -> None:
         if picking.changed:
             self._change_basket(chat_id, hh, picking.changed, checked=True)
-        if picking.picked or picking.when == "now" or (hh.ledger().basket() and not picking.changed):
-            return self._order(chat_id, hh, picking.picked, picking.when, picking.address)
+        catalog = hh.catalog()
+        picked = [(k, q) for k, q in picking.picked if catalog.choices(k)]
+        if picked or picking.when == "now" or (hh.ledger().basket() and not picking.changed):
+            return self._order(chat_id, hh, picked, picking.when, picking.address)
         if picking.changed:
             return self._show_basket(chat_id, hh)
         self._say(chat_id, "Nothing left to order.")
@@ -805,7 +807,17 @@ class Bot:
         hh.ledger().set_basket([])
         self._say(chat_id, "Basket emptied.")
 
-    def _drop_from_basket(self, hh: Household, keys: set[str]) -> None:
+    def _drop_from_basket(self, chat_id: int, hh: Household, keys: set[str]) -> None:
+        with self.lock:
+            changed_pick = False
+            for p in self.picking.values():
+                if p.household == hh.id:
+                    kept_picked = [(k, q) for k, q in p.picked if k not in keys]
+                    if len(kept_picked) != len(p.picked):
+                        p.picked = kept_picked
+                        changed_pick = True
+        if changed_pick:
+            self._save()
         basket = hh.ledger().basket()
         kept = [(k, q) for k, q in basket if k not in keys]
         if len(kept) != len(basket):
@@ -813,6 +825,8 @@ class Bot:
             if not kept:
                 self._unhold(hh)
                 self._withdraw(hh)
+            elif hh.ledger().offer():
+                self._show_basket(chat_id, hh)
 
     def _reset_cmd(self, chat_id: int, hh: Household, arg: str) -> None:
         arg = arg.strip()
@@ -826,9 +840,9 @@ class Bot:
                 for key, _ in saved[:20]
                 if len((data := f"reset:{hh.id}:{key}").encode()) <= 64
             ]
+            hint = "\n\nOr send /reset <item>." if len(buttons) < len(saved) else ""
             if len(saved) > 1:
                 buttons.append(("🔄 Reset all", f"reset_all:{hh.id}"))
-            hint = "\n\nOr send /reset <item>." if len(saved) > 20 else ""
             return self._say(chat_id, "Saved products (tap to reset):\n" + "\n".join(lines) + hint, buttons or None)
         if normalize(arg) == "all":
             return self._reset_all(chat_id, hh)
@@ -842,15 +856,16 @@ class Bot:
             self._reset(chat_id, hh, [key])
 
     def _reset(self, chat_id: int, hh: Household, names: list[str]) -> None:
+        catalog = hh.catalog()
         done, missing = [], []
         for name in names:
-            if key := hh.catalog().reset(name):
+            if key := catalog.reset(name):
                 if key not in done:
                     done.append(key)
-            else:
+            elif catalog.lookup(name) not in done:
                 missing.append(name)
         if done:
-            self._drop_from_basket(hh, set(done))
+            self._drop_from_basket(chat_id, hh, set(done))
             log.info("variants reset", count=len(done))
             joined = ", ".join(f'"{k}"' for k in done)
             self._say(chat_id, f"Reset {joined}. Next time you ask, I'll show you options to pick.")
@@ -860,7 +875,7 @@ class Bot:
     def _reset_all(self, chat_id: int, hh: Household) -> None:
         if not (done := hh.catalog().reset_all()):
             return self._say(chat_id, "No saved products to reset.")
-        self._drop_from_basket(hh, set(done))
+        self._drop_from_basket(chat_id, hh, set(done))
         log.info("variants reset", count=len(done), all=True)
         self._say(chat_id, "Reset all saved products. Next time you ask for an item, I'll show you options to pick.")
 

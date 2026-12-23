@@ -477,7 +477,11 @@ class Zepto:
 
     def past_orders(self, limit: int = 20, detail_limit: int = 10) -> list[tuple[Product, int]]:
         """Variants from recent non-cancelled orders: (product, order_count), most frequent then most recent."""
-        reply = self.tool("list_order_history", quiet=True, limit=limit, pageNumber=1)
+        try:
+            reply = self.tool("list_order_history", quiet=True, limit=limit, pageNumber=1)
+        except ShopError as e:
+            log.warning("past orders skipped", error=e.logged)
+            return []
         if not reply:
             return []
         orders = [o for o in reply.get("orders") or [] if not _cancelled(o)]
@@ -489,7 +493,12 @@ class Zepto:
             items = _order_items(o)
             if not items and details_ok and details_fetched < detail_limit and (oid := o.get("id") or o.get("orderId")):
                 details_fetched += 1
-                detail = self.tool("get_order_details", quiet=True, orderId=oid)
+                try:
+                    detail = self.tool("get_order_details", quiet=True, orderId=oid)
+                except ShopError as e:
+                    log.warning("order details skipped", error=e.logged)
+                    details_ok = False
+                    detail = None
                 if detail is None:
                     details_ok = False
                 else:

@@ -1447,3 +1447,56 @@ def test_reset_all_command_and_missing_item(bot, shop):
     bot._on_message(message("/reset"))
     sent(bot, "No saved products to reset.")
     idle(bot)
+
+
+def test_past_order_not_in_search_results_checks_stock_and_selects(bot, shop):
+    hh, fake = shop
+    usual = Product("Akshayakalpa Organic Milk", "500 ml", "https://shop.example/pn/ak/pvid/pv-ak", "₹45")
+    fake.past_orders = lambda **_: [(usual, 8)]
+    fake.search = lambda query, limit=12: [
+        Product("Other Milk", "500 ml", "https://shop.example/pn/o/pvid/pv-o", "₹30")
+    ]
+    fake.price = lambda p: "₹48"
+    bot.decide.match_past = lambda asked, candidates: [0]
+
+    reads(bot, add=[("organic milk", 1)])
+    bot._on_message(message("organic milk"))
+    sent(bot, "Picked from past orders:", having="organic milk → Akshayakalpa Organic Milk (500 ml)")
+    idle(bot)
+    [saved] = hh.catalog().choices("organic milk")
+    assert (saved.sizes[0].variant, saved.sizes[0].price) == ("pv-ak", "₹48")
+
+
+def test_duplicate_reset_names_and_open_picking_and_long_key_hint(bot, shop):
+    hh, _ = shop
+    # Duplicate/aliased reset names don't emit a spurious "No saved product".
+    store.write(
+        hh.catalog().path,
+        {
+            **store.read(hh.catalog().path, {}),
+            "milk": {
+                "aliases": ["doodh"],
+                "choices": [one(Product("Milk", "500 ml", "https://shop.example/milk", "₹30")).to_json()],
+            },
+        },
+    )
+    reads(bot, reset=["milk", "doodh"])
+    bot._on_message(message("reset milk and doodh"))
+    sent(bot, 'Reset "milk".')
+    idle(bot)
+    assert not any('No saved product for "doodh"' in t for _, t, _ in bot.tg.sent)
+
+    # Long UTF-8 item key exceeding 64-byte callback_data omits its button and shows the /reset <item> hint.
+    long_key = "दूध" * 10
+    hh.catalog().learn(long_key, one(Product("Long Milk", "500 ml", "https://shop.example/lm", "₹30")))
+    bot._on_message(message("/reset"))
+    sent(bot, "Saved products (tap to reset):", having="Or send /reset <item>.")
+    idle(bot)
+
+    # Resetting an item already picked in an open Picking session does not re-add it in _settled.
+    p = botmod.Picking(NEW, hh.id, {}, picked=[("bread", 1)])
+    bot.picking["pid1"] = p
+    bot._reset(NEW, hh, ["bread"])
+    assert p.picked == []
+    bot._settled(NEW, hh, p)
+    sent(bot, "Nothing left to order.")
