@@ -72,6 +72,9 @@ class FakeDecider:
     def match_address(self, spoken, labels):
         return None
 
+    def match_past(self, asked, candidates):
+        return []
+
 
 @pytest.fixture
 def bot(tmp_path, monkeypatch):
@@ -216,6 +219,9 @@ class FakeShop:
 
     def search(self, query, limit=4):
         return [Product(f"{query.title()} {n}", "1 pc", f"https://shop.example/{query}/{n}", "₹60") for n in (1, 2)]
+
+    def past_orders(self, limit=20, detail_limit=10):
+        return []
 
     def price(self, product):
         return ""
@@ -1347,3 +1353,97 @@ def test_worker_failure_alerts_admin(bot, shop):
     bot._on_message(message("2 bread"))
     said(bot, "Something went wrong.")
     sent(bot, "⚠️ Bot error in handle:", chat=ADMIN, having="RuntimeError")
+
+
+def test_new_item_selects_usual_variant_from_past_orders(bot, shop):
+    hh, fake = shop
+    amul_half = Product("Amul Taaza Milk", "500 ml", "https://shop.example/pn/amul/pvid/pv-500", "₹30", family="amul")
+    amul_full = Product("Amul Taaza Milk", "1 l", "https://shop.example/pn/amul/pvid/pv-1000", "₹58", family="amul")
+    mother = Product("Mother Dairy Milk", "500 ml", "https://shop.example/pn/md/pvid/pv-md", "₹32", family="md")
+    fake.past_orders = lambda **_: [(amul_half, 5), (mother, 2), (amul_full, 1)]
+    fake.search = lambda query, limit=12: [amul_full, amul_half, mother]
+    bot.decide.match_past = lambda asked, candidates: list(range(len(candidates)))
+
+    reads(bot, add=[("curd", 2)])
+    bot._on_message(message("2 curd"))
+    sent(bot, "Picked from past orders:", having="curd → Amul Taaza Milk (500 ml)")
+    sent(bot, "🧺 Your basket", having="Amul Taaza Milk 1 l ×1")
+    idle(bot)
+    # Learned with usual (500 ml) first and 1 l as an alternate size.
+    [saved] = hh.catalog().choices("curd")
+    assert [p.variant for p in saved.sizes] == ["pv-500", "pv-1000"]
+    assert not any(t.startswith('Which "curd"') for _, t, _ in bot.tg.sent)
+
+
+def test_past_order_out_of_stock_falls_back_to_options(bot, shop):
+    _, fake = shop
+    old_eggs = Product("Old Eggs", "6 pcs", "https://shop.example/pn/old/pvid/pv-old", "₹60")
+    fake.gone.add("Old Eggs")
+    fake.past_orders = lambda **_: [(old_eggs, 4)]
+    bot.decide.match_past = lambda asked, candidates: [0]
+
+    reads(bot, add=[("egg", 1)])
+    bot._on_message(message("egg"))
+    said(bot, 'Which "egg"')
+    idle(bot)
+    assert not any(t.startswith("Picked from past orders:") for _, t, _ in bot.tg.sent)
+
+
+def test_reset_command_buttons_and_skips_past_orders_next_time(bot, shop):
+    hh, fake = shop
+    amul = Product("Amul Taaza Milk", "500 ml", "https://shop.example/pn/amul/pvid/pv-500", "₹30")
+    fake.past_orders = lambda **_: [(amul, 6)]
+    fake.search = lambda query, limit=12: [
+        amul,
+        Product("Mother Dairy Milk", "500 ml", "https://shop.example/pn/md/pvid/pv-md", "₹32"),
+    ]
+    bot.decide.match_past = lambda asked, candidates: [0]
+
+    # /reset lists saved items with buttons.
+    bot._on_message(message("/reset"))
+    buttons = said(bot, "Saved products (tap to reset):")
+    idle(bot)
+    milk_btn = next(data for label, data in buttons if label == "🔄 Reset milk")
+    assert any(label == "🔄 Reset all" for label, _ in buttons)
+
+    # Tapping the milk reset button resets milk and removes it from any basket.
+    hh.ledger().set_basket([("milk", 1)])
+    msg_id = len(bot.tg.sent)
+    bot._on_button(
+        {"id": "q", "from": {"id": NEW}, "data": milk_btn, "message": {"chat": {"id": NEW}, "message_id": msg_id}}
+    )
+    sent(bot, 'Reset "milk".')
+    idle(bot)
+    assert hh.catalog().choices("milk") == []
+    assert hh.catalog().is_reset("milk")
+    assert hh.ledger().basket() == []
+
+    # Next time user asks for milk, past orders are skipped and options are shown.
+    reads(bot, add=[("milk", 1)])
+    bot._on_message(message("milk"))
+    said(bot, 'Which "milk"')
+    idle(bot)
+    assert not any(t.startswith("Picked from past orders:") for _, t, _ in bot.tg.sent)
+
+
+def test_natural_language_reset_and_order_shows_options_immediately(bot, shop):
+    hh, _ = shop
+    reads(bot, reset=["milk"], add=[("milk", 2)])
+    bot._on_message(message("reset milk and order 2 milk"))
+    sent(bot, 'Reset "milk".')
+    said(bot, 'Which "milk" (×2)?')
+    idle(bot)
+    assert hh.catalog().is_reset("milk")
+
+
+def test_reset_all_command_and_missing_item(bot, shop):
+    hh, _ = shop
+    bot._on_message(message("/reset cheese"))
+    sent(bot, 'No saved product for "cheese".')
+    bot._on_message(message("/reset all"))
+    sent(bot, "Reset all saved products.")
+    idle(bot)
+    assert hh.catalog().saved() == []
+    bot._on_message(message("/reset"))
+    sent(bot, "No saved products to reset.")
+    idle(bot)
