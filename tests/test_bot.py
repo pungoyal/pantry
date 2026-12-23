@@ -489,6 +489,7 @@ def test_a_pick_survives_a_restart(bot, shop):
     bot.tg.edit_text = lambda *_: None
     bot._on_message(message("jam"))
     said(bot, "Jam 2")
+    idle(bot)
     pid = next(iter(bot.picking))
 
     new = restarted(bot)
