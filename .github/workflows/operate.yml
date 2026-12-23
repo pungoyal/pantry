@@ -25,7 +25,7 @@ concurrency:
 jobs:
   run:
     timeout-minutes: 15  # `remove` stops the bot, which may finish an order first
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-26.04-arm
     environment: oracle-cloud
     env:
       DIR: ${{ vars.DEPLOY_DIR || '/opt/pantry' }}
