@@ -312,9 +312,9 @@ def test_match_address_requires_high_confidence_and_fails_safe():
 
 def test_match_past_filters_by_threshold_and_preserves_frequency_order():
     candidates = [
-        (Choice("Amul Taaza Milk", [Product("Amul Taaza Milk", "500 ml", "/p/1")]), 8),
-        (Choice("Nestle Milkmaid", [Product("Nestle Milkmaid", "380 g", "/p/2")]), 3),
-        (Choice("Mother Dairy Milk", [Product("Mother Dairy Milk", "500 ml", "/p/3")]), 2),
+        ("Amul Taaza Milk", 8),
+        ("Nestle Milkmaid", 3),
+        ("Mother Dairy Milk", 2),
     ]
     answers = {
         "p0": SimpleNamespace(noul=0.95),

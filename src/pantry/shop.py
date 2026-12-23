@@ -17,7 +17,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 import structlog
 
 from . import store
-from .catalog import Product
+from .catalog import Product, normalize
 
 SITE = "https://www.zepto.com"
 MCP = "https://mcp.zepto.co.in/mcp"
@@ -93,56 +93,10 @@ def _url(name: str, variant: str) -> str:
 
 
 def _order_items(order: dict) -> list[dict]:
-    for key in ("items", "products", "orderItems", "lineItems", "orderProducts", "productDetails", "cartItems"):
+    for key in ("productsNamesAndCounts", "items", "products", "orderItems", "lineItems"):
         if isinstance(items := order.get(key), list) and items:
             return items
-    for value in order.values():
-        if isinstance(value, list) and value and isinstance(value[0], dict):
-            return value
     return []
-
-
-def _past_product(item: dict) -> Product | None:
-    pv = item.get("productVariant") or item.get("product_variant") or {}
-    prod = item.get("product") or {}
-    variant = str(
-        item.get("productVariantId")
-        or item.get("product_variant_id")
-        or item.get("variantId")
-        or item.get("variant_id")
-        or item.get("pvid")
-        or pv.get("id")
-        or ""
-    ).strip()
-    name = str(
-        item.get("name")
-        or item.get("productName")
-        or item.get("product_name")
-        or prod.get("name")
-        or pv.get("name")
-        or ""
-    ).strip()
-    if not (variant and name):
-        return None
-    size = _size(
-        item.get("packSize")
-        or item.get("pack_size")
-        or item.get("formattedPacksize")
-        or item.get("formatted_packsize")
-        or item.get("size")
-        or pv.get("formattedPacksize")
-        or pv.get("packSize")
-        or ""
-    )
-    price_raw = item.get("sellingPrice") or item.get("selling_price") or item.get("price") or pv.get("sellingPrice")
-    mrp_raw = item.get("mrp") or pv.get("mrp")
-    price = _rupees(price_raw) if isinstance(price_raw, int) and price_raw > 0 else ""
-    mrp = _rupees(mrp_raw) if isinstance(mrp_raw, int) and isinstance(price_raw, int) and mrp_raw > price_raw else ""
-    image = (item.get("imageUrl") or item.get("image_url") or item.get("image") or pv.get("imageUrl") or "").replace(
-        "f-auto", "f-jpg"
-    )
-    family = str(item.get("productId") or item.get("product_id") or prod.get("id") or pv.get("productId") or "")
-    return Product(name, size, _url(name, variant), price, image, mrp, family)
 
 
 def _cancelled(order: dict) -> bool:
@@ -497,27 +451,8 @@ class Zepto:
         log.info("no new order in the history")
         return False
 
-    def _order_detail_tool(self) -> tuple[str, str] | None:
-        """Discovers Zepto MCP's order-detail tool name and order-id parameter via tools/list."""
-        try:
-            tools = (self._rpc("tools/list").get("result") or {}).get("tools") or []
-        except ShopError:
-            return None
-        order_tools = [t for t in tools if isinstance(t, dict) and "order" in str(t.get("name", "")).lower()]
-        log.info("order tools discovered", tools=[t.get("name") for t in order_tools])
-        for t in order_tools:
-            name = str(t.get("name") or "")
-            low = name.lower()
-            if any(skip in low for skip in ("create", "list", "cancel", "wallet", "place")):
-                continue
-            props = (t.get("inputSchema") or {}).get("properties") or {}
-            arg = next((k for k in props if "order" in k.lower() or k.lower() == "id"), None)
-            if arg:
-                return name, arg
-        return None
-
-    def past_orders(self, limit: int = 20, detail_limit: int = 10) -> list[tuple[Product, int]]:
-        """Variants from recent non-cancelled orders: (product, order_count), most frequent then most recent."""
+    def past_orders(self, limit: int = 20) -> list[tuple[str, int]]:
+        """Product names from recent non-cancelled orders: (name, order_count), most frequent then most recent."""
         try:
             reply = self.tool("list_order_history", quiet=True, limit=limit, pageNumber=1)
         except ShopError as e:
@@ -526,54 +461,22 @@ class Zepto:
         if not reply:
             return []
         orders = [o for o in reply.get("orders") or [] if not _cancelled(o)]
-        products: dict[str, Product] = {}
+        names: dict[str, str] = {}
         counts: dict[str, int] = {}
         recency: dict[str, int] = {}
-        detail_tool: tuple[str, str] | bool | None = False  # False = not looked up yet
-        details_fetched = 0
-        sample_detail_keys: list[str] = []
-        sample_item_keys: list[str] = []
         for idx, o in enumerate(orders):
-            items = _order_items(o)
-            if not items and detail_tool is not None and details_fetched < detail_limit:
-                oid = o.get("id") or o.get("orderId") or o.get("order_id")
-                if oid:
-                    if detail_tool is False:
-                        detail_tool = self._order_detail_tool()
-                    if detail_tool:
-                        tool_name, arg_name = detail_tool
-                        details_fetched += 1
-                        try:
-                            detail = self.tool(tool_name, quiet=True, **{arg_name: oid})
-                        except ShopError as e:
-                            log.warning("order details skipped", error=e.logged)
-                            detail_tool = None
-                            detail = None
-                        if detail is None:
-                            detail_tool = None
-                        else:
-                            if not sample_detail_keys:
-                                sample_detail_keys = sorted(detail.keys())
-                            items = _order_items(detail) or _order_items(detail.get("order") or {})
             seen: set[str] = set()
-            for raw in items:
+            for raw in _order_items(o):
                 if not isinstance(raw, dict):
                     continue
-                if not sample_item_keys:
-                    sample_item_keys = sorted(raw.keys())
-                if not (p := _past_product(raw)) or p.variant in seen:
+                name = str(raw.get("name") or raw.get("productName") or raw.get("product_name") or "").strip()
+                key = normalize(name)
+                if not key or key in seen:
                     continue
-                seen.add(p.variant)
-                products.setdefault(p.variant, p)
-                recency.setdefault(p.variant, idx)
-                counts[p.variant] = counts.get(p.variant, 0) + 1
-        ranked = sorted(products, key=lambda v: (-counts[v], recency[v]))
-        extra = {}
-        if orders and not ranked:
-            extra = {
-                "order_keys": sorted(orders[0].keys()),
-                "detail_keys": sample_detail_keys,
-                "item_keys": sample_item_keys,
-            }
-        log.info("past orders read", orders=len(orders), variants=len(ranked), **extra)
-        return [(products[v], counts[v]) for v in ranked]
+                seen.add(key)
+                names.setdefault(key, name)
+                recency.setdefault(key, idx)
+                counts[key] = counts.get(key, 0) + 1
+        ranked = sorted(names, key=lambda k: (-counts[k], recency[k]))
+        log.info("past orders read", orders=len(orders), products=len(ranked))
+        return [(names[k], counts[k]) for k in ranked]
