@@ -21,7 +21,7 @@ RUN mkdir -p /data && chown bot:bot /data
 COPY --link src ./src
 ENV PYTHONPATH=/app/src
 ARG REVISION=dev
-LABEL org.opencontainers.image.source=https://github.com/vaari-dev/pantry org.opencontainers.image.revision=$REVISION
+LABEL org.opencontainers.image.source=https://github.com/pungoyal/pantry org.opencontainers.image.revision=$REVISION
 
 USER bot
 VOLUME /data

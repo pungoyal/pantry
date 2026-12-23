@@ -1,7 +1,7 @@
 # Pantry
 
 A Telegram bot that orders groceries from Zepto, from a voice note or text like *"bread aur do anda"*.
-Using it: [vaari-dev.github.io/pantry](https://vaari-dev.github.io/pantry/), built from `site/` by
+Using it: [www.vaari.dev/pantry](https://www.vaari.dev/pantry/), built from `site/` by
 `python3 site/build.py`, which fails if the site disagrees with the code.
 
 ```

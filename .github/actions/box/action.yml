@@ -1,5 +1,5 @@
 name: Box
-description: Reaches the OCI box as `ssh box` (same setup as the other vaari-dev services)
+description: Reaches the OCI box as `ssh box`
 inputs:
   host: { required: true }
   user: { required: true }

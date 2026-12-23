@@ -42,7 +42,7 @@ case "${1:?command}" in
     moving
     compose up -d --remove-orphans  # the old bot finishes its jobs first: stop_grace_period
     wait_healthy
-    docker image prune -f --filter "label=org.opencontainers.image.source=https://github.com/vaari-dev/pantry" >/dev/null
+    docker image prune -f --filter "label=org.opencontainers.image.source=https://github.com/pungoyal/pantry" >/dev/null
     ;;
   check)
     in_bot python -m pantry check
