@@ -75,10 +75,9 @@ jobs:
           TELEGRAM_ADMIN_ID: ${{ vars.TELEGRAM_ADMIN_ID }}
           LOG_LEVEL: ${{ vars.LOG_LEVEL }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY || secrets.GOOGLE_API_KEY }}
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
         run: |
           required=(TELEGRAM_BOT_TOKEN TELEGRAM_ADMIN_ID GEMINI_API_KEY)
-          optional=(LOG_LEVEL ANTHROPIC_API_KEY)
+          optional=(LOG_LEVEL)
           for name in "${required[@]}"; do
             [ -n "${!name}" ] || { echo "::error::$name is unset in the oracle-cloud environment." >&2; exit 1; }
           done
