@@ -15,6 +15,8 @@ RUN mkdir -p /opt/whisper \
 
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
+# Build portable ggml codegen: GitHub ARM64 runners expose newer ISA extensions than Oracle Cloud hosts.
+ENV GGML_NATIVE=OFF
 # Build dependencies first so code-only changes reuse compiled crates (including whisper.cpp).
 RUN mkdir src && printf 'fn main() {}\n' > src/main.rs && : > src/lib.rs \
  && cargo build --release --locked --features whisper \
