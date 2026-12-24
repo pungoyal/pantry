@@ -4,10 +4,6 @@ version = "0.1.0"
 edition = "2024"
 description = "Pantry: groceries from a Telegram voice note"
 
-[features]
-default = []
-whisper = ["dep:whisper-rs"]
-
 [dependencies]
 base64 = "0.23"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
@@ -29,4 +25,3 @@ unicode-general-category = "1"
 unicode-normalization = "0.1"
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
 url = "2"
-whisper-rs = { version = "0.16", optional = true }

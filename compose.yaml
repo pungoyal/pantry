@@ -12,7 +12,7 @@ services:
       TZ: Asia/Kolkata  # daily cap, health check
     volumes:
       - data:/data
-    mem_limit: 3g
+    mem_limit: 256m
     security_opt:
       - no-new-privileges:true
     cap_drop: [ALL]

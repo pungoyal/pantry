@@ -46,31 +46,45 @@ pub fn set_context(ctx: LogContext) {
     });
 }
 
-/// Temporarily binds `(key, value)` on the current thread, restoring the prior state on return.
-pub fn with_bound<R>(key: impl Into<String>, value: impl Into<Value>, f: impl FnOnce() -> R) -> R {
-    let key = key.into();
-    let prev = CTX.with(|c| c.borrow_mut().fields.insert(key.clone(), value.into()));
-    struct Guard {
-        key: String,
-        prev: Option<Value>,
-    }
+/// Temporarily binds structured JSON fields on the current thread, restoring the prior state on return.
+pub fn with_fields<R>(fields: &[(&str, Value)], f: impl FnOnce() -> R) -> R {
+    let prev: Vec<(String, Option<Value>)> = CTX.with(|c| {
+        let mut ctx = c.borrow_mut();
+        fields
+            .iter()
+            .map(|(k, v)| {
+                let key = (*k).to_string();
+                let old = ctx.fields.insert(key.clone(), v.clone());
+                (key, old)
+            })
+            .collect()
+    });
+    struct Guard(Vec<(String, Option<Value>)>);
     impl Drop for Guard {
         fn drop(&mut self) {
             CTX.with(|c| {
                 let mut ctx = c.borrow_mut();
-                match self.prev.take() {
-                    Some(v) => {
-                        ctx.fields.insert(self.key.clone(), v);
-                    }
-                    None => {
-                        ctx.fields.remove(&self.key);
+                for (key, old) in self.0.drain(..).rev() {
+                    match old {
+                        Some(v) => {
+                            ctx.fields.insert(key, v);
+                        }
+                        None => {
+                            ctx.fields.remove(&key);
+                        }
                     }
                 }
             });
         }
     }
-    let _guard = Guard { key, prev };
+    let _guard = Guard(prev);
     f()
+}
+
+/// Temporarily binds `(key, value)` on the current thread, restoring the prior state on return.
+pub fn with_bound<R>(key: impl Into<String>, value: impl Into<Value>, f: impl FnOnce() -> R) -> R {
+    let key = key.into();
+    with_fields(&[(key.as_str(), value.into())], f)
 }
 
 struct JsonVisitor {
@@ -259,5 +273,44 @@ mod tests {
         assert_eq!(lines[1]["msg"], "health check failed");
         assert_eq!(lines[1]["update_id"], 42);
         assert!(lines[1].get("household_id").is_none());
+    }
+
+    #[test]
+    fn with_fields_emits_native_json_containers_and_restores_prior_context() {
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::registry().with(CaptureLayer(captured.clone()));
+
+        clear_context();
+        bind_context("problems", serde_json::json!(["outer"]));
+        tracing::subscriber::with_default(subscriber, || {
+            with_fields(
+                &[
+                    ("unavailable", serde_json::json!({"milk": "out of stock"})),
+                    ("problems", serde_json::json!([])),
+                    ("settings", serde_json::json!(["limit"])),
+                ],
+                || {
+                    tracing::info!(items = 1, "order finished");
+                },
+            );
+            tracing::info!("after");
+        });
+        clear_context();
+
+        let lines = captured.lock().unwrap();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(
+            lines[0]["unavailable"],
+            serde_json::json!({"milk": "out of stock"})
+        );
+        assert_eq!(lines[0]["problems"], serde_json::json!([]));
+        assert_eq!(lines[0]["settings"], serde_json::json!(["limit"]));
+        assert!(lines[0]["unavailable"].is_object());
+        assert!(lines[0]["problems"].is_array());
+        assert!(lines[0]["settings"].is_array());
+
+        assert_eq!(lines[1]["problems"], serde_json::json!(["outer"]));
+        assert!(lines[1].get("unavailable").is_none());
+        assert!(lines[1].get("settings").is_none());
     }
 }

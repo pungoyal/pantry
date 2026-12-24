@@ -5,8 +5,7 @@ Using it: [www.vaari.dev/pantry](https://www.vaari.dev/pantry/), built from `sit
 `python3 site/build.py`, which fails if the site disagrees with the code.
 
 ```
-Telegram ⇄ bot ─ Whisper: voice → text
-               ├ Gemini: text → items, basket edits, settings, and fast decisions
+Telegram ⇄ bot ─ Gemini: voice → text, text → items, basket edits, settings, and fast decisions
                └ Zepto's MCP server: search, cart, bill, order
 ```
 
@@ -25,5 +24,5 @@ Logs: Loki, `{service_name="pantry"}`; never message text.
 ## Develop
 
 ```sh
-cargo fmt --check && cargo clippy --all-targets --all-features -- -D warnings && cargo test --all-features && python3 -m unittest discover -s site -p 'test_*.py'
+cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test --locked && python3 -m unittest discover -s site -p 'test_*.py'
 ```
