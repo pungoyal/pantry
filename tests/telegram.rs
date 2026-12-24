@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -11,7 +11,10 @@ use tracing_subscriber::prelude::*;
 use url::form_urlencoded;
 
 use pantry::http::{HttpClient, HttpError, HttpMethod, HttpRequest, HttpResponse};
-use pantry::telegram::{Telegram, TelegramApi, keyboard, strikethrough};
+use pantry::telegram::{
+    MAX_PHOTO_BYTES, PHOTO_PREFETCH_TIMEOUT, PrefetchedPhoto, Telegram, TelegramApi, keyboard,
+    strikethrough,
+};
 
 type Handler = Box<dyn Fn(&HttpRequest) -> Result<HttpResponse, HttpError> + Send + Sync>;
 
@@ -271,28 +274,6 @@ fn send_updates_and_suppressed_methods_match_wire_contract() {
 
 #[test]
 fn send_photo_falls_back_to_send_message_on_failure() {
-    struct MsgCapture(Arc<Mutex<Vec<String>>>);
-    struct MsgVisitor(String);
-    impl Visit for MsgVisitor {
-        fn record_str(&mut self, field: &Field, value: &str) {
-            if field.name() == "message" {
-                self.0 = value.to_string();
-            }
-        }
-        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-            if field.name() == "message" {
-                self.0 = format!("{value:?}");
-            }
-        }
-    }
-    impl<S: Subscriber> Layer<S> for MsgCapture {
-        fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
-            let mut v = MsgVisitor(String::new());
-            event.record(&mut v);
-            self.0.lock().unwrap().push(v.0);
-        }
-    }
-
     let http = MockHttp::new(|req| match method_of(req) {
         "sendPhoto" => json_err("Bad Request: failed to get HTTP URL content"),
         "sendMessage" => json_ok(json!({ "message_id": 99 })),
@@ -303,7 +284,7 @@ fn send_photo_falls_back_to_send_message_on_failure() {
     let entity = strikethrough("Milk ₹30 ₹35", "₹35");
 
     let logged = Arc::new(Mutex::new(Vec::new()));
-    let subscriber = tracing_subscriber::registry().with(MsgCapture(Arc::clone(&logged)));
+    let subscriber = tracing_subscriber::registry().with(LogCapture(Arc::clone(&logged)));
     let id = tracing::subscriber::with_default(subscriber, || {
         tg.send_photo(
             10,
@@ -320,7 +301,7 @@ fn send_photo_falls_back_to_send_message_on_failure() {
             .lock()
             .unwrap()
             .iter()
-            .any(|m| m == "photo not shown"),
+            .any(|(m, _)| m == "photo not shown"),
         "expected 'photo not shown' log, got {:?}",
         *logged.lock().unwrap()
     );
@@ -463,4 +444,411 @@ fn token_never_leaks_in_errors_or_debug() {
     // 6. Debug output never contains the token.
     let dbg = format!("{tg:?}");
     assert!(!dbg.contains(secret), "token leaked in Debug: {dbg}");
+}
+
+// --- Photo prefetch & multipart sendPhoto tests ---
+
+struct LogCapture(Arc<Mutex<Vec<(String, String)>>>);
+
+struct LogVisitor {
+    message: String,
+    error: String,
+}
+
+impl Visit for LogVisitor {
+    fn record_str(&mut self, field: &Field, value: &str) {
+        match field.name() {
+            "message" => self.message = value.to_string(),
+            "error" => self.error = value.to_string(),
+            _ => {}
+        }
+    }
+
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        match field.name() {
+            "message" => self.message = format!("{value:?}"),
+            "error" => self.error = format!("{value:?}"),
+            _ => {}
+        }
+    }
+}
+
+impl<S: Subscriber> Layer<S> for LogCapture {
+    fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
+        let mut v = LogVisitor {
+            message: String::new(),
+            error: String::new(),
+        };
+        event.record(&mut v);
+        self.0.lock().unwrap().push((v.message, v.error));
+    }
+}
+
+struct MultipartPart {
+    headers: HashMap<String, String>,
+    body: Vec<u8>,
+}
+
+fn parse_multipart(req: &HttpRequest) -> (String, Vec<MultipartPart>) {
+    let ct = req
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        .map(|(_, v)| v.as_str())
+        .expect("missing content-type header");
+    let boundary = ct
+        .strip_prefix("multipart/form-data; boundary=")
+        .expect("expected multipart/form-data boundary")
+        .to_string();
+    let body = req.body.as_deref().expect("missing multipart body");
+    let delim = format!("--{boundary}").into_bytes();
+    let mut parts = Vec::new();
+    let mut pos = 0;
+
+    let mut closed = false;
+    while let Some(rel) = body[pos..].windows(delim.len()).position(|w| w == delim) {
+        let after = pos + rel + delim.len();
+        if body[after..].starts_with(b"--") {
+            assert_eq!(
+                &body[after..],
+                b"--\r\n",
+                "expected closing boundary to end with --\\r\\n"
+            );
+            closed = true;
+            break;
+        }
+        assert!(
+            body[after..].starts_with(b"\r\n"),
+            "expected CRLF after boundary"
+        );
+        let part_start = after + 2;
+        let next_rel = body[part_start..]
+            .windows(delim.len())
+            .position(|w| w == delim)
+            .expect("missing closing boundary");
+        let part_end = part_start + next_rel;
+        assert!(
+            part_end >= 2 && &body[part_end - 2..part_end] == b"\r\n",
+            "expected CRLF before next boundary"
+        );
+        let raw_part = &body[part_start..part_end - 2];
+        let header_end = raw_part
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("missing header/body separator");
+        let header_str = std::str::from_utf8(&raw_part[..header_end]).unwrap();
+        let mut headers = HashMap::new();
+        for line in header_str.split("\r\n") {
+            let (k, v) = line.split_once(": ").expect("malformed part header");
+            headers.insert(k.to_ascii_lowercase(), v.to_string());
+        }
+        parts.push(MultipartPart {
+            headers,
+            body: raw_part[header_end + 4..].to_vec(),
+        });
+        pos = part_end;
+    }
+
+    assert!(closed, "missing closing multipart boundary");
+    (boundary, parts)
+}
+
+#[test]
+fn prefetch_photos_runs_in_parallel_and_infers_content_type() {
+    let gate = Arc::new((Mutex::new((0usize, 0usize)), Condvar::new()));
+    let gate_clone = Arc::clone(&gate);
+    let http = MockHttp::new(move |req| {
+        assert_eq!(req.method, HttpMethod::Get);
+        assert_eq!(req.timeout, PHOTO_PREFETCH_TIMEOUT);
+        let (lock, cvar) = &*gate_clone;
+        let mut st = lock.lock().unwrap();
+        st.0 += 1;
+        if st.0 > st.1 {
+            st.1 = st.0;
+        }
+        cvar.notify_all();
+        let (mut st, _) = cvar
+            .wait_timeout_while(st, Duration::from_secs(2), |s| s.1 < 4)
+            .unwrap();
+        st.0 -= 1;
+        drop(st);
+
+        let mut headers = HashMap::new();
+        let body = match req.url.as_str() {
+            "https://cdn.example/1" => {
+                headers.insert(
+                    "content-type".to_string(),
+                    "image/webp; charset=utf-8".to_string(),
+                );
+                b"WEBP-BYTES".to_vec()
+            }
+            "https://cdn.example/2.png?tr=w-400" => {
+                headers.insert(
+                    "content-type".to_string(),
+                    "application/octet-stream".to_string(),
+                );
+                b"PNG-BYTES".to_vec()
+            }
+            "https://cdn.example/3.GIF" => b"GIF-BYTES".to_vec(),
+            "https://cdn.example/no-ext" => b"JPG-DEFAULT".to_vec(),
+            other => panic!("unexpected url {other}"),
+        };
+        Ok(HttpResponse {
+            status: 200,
+            headers,
+            body,
+        })
+    });
+
+    let tg = Telegram::with_http("tok123", http);
+    let urls = [
+        "https://cdn.example/1",
+        "https://cdn.example/2.png?tr=w-400",
+        "https://cdn.example/3.GIF",
+        "https://cdn.example/no-ext",
+    ];
+    let photos = tg.prefetch_photos(&urls);
+    assert_eq!(
+        gate.0.lock().unwrap().1,
+        4,
+        "expected all 4 photo fetches to overlap concurrently"
+    );
+    assert_eq!(photos.len(), 4);
+
+    let p0 = photos[0].as_ref().unwrap();
+    assert_eq!(p0.bytes, b"WEBP-BYTES");
+    assert_eq!(p0.content_type, "image/webp");
+    assert_eq!(p0.filename, "photo.webp");
+
+    let p1 = photos[1].as_ref().unwrap();
+    assert_eq!(p1.bytes, b"PNG-BYTES");
+    assert_eq!(p1.content_type, "image/png");
+    assert_eq!(p1.filename, "photo.png");
+
+    let p2 = photos[2].as_ref().unwrap();
+    assert_eq!(p2.bytes, b"GIF-BYTES");
+    assert_eq!(p2.content_type, "image/gif");
+    assert_eq!(p2.filename, "photo.gif");
+
+    let p3 = photos[3].as_ref().unwrap();
+    assert_eq!(p3.bytes, b"JPG-DEFAULT");
+    assert_eq!(p3.content_type, "image/jpeg");
+    assert_eq!(p3.filename, "photo.jpg");
+}
+
+#[test]
+fn prefetch_photos_guards_https_size_limit_and_errors() {
+    let http = MockHttp::new(|req| match req.url.as_str() {
+        "https://cdn.example/exact.jpg" => Ok(HttpResponse {
+            status: 200,
+            headers: HashMap::new(),
+            body: vec![0xAB; MAX_PHOTO_BYTES],
+        }),
+        "https://cdn.example/too-big.jpg" => Ok(HttpResponse {
+            status: 200,
+            headers: HashMap::new(),
+            body: vec![0xCD; MAX_PHOTO_BYTES + 1],
+        }),
+        "https://cdn.example/empty.jpg" => Ok(HttpResponse {
+            status: 200,
+            headers: HashMap::new(),
+            body: Vec::new(),
+        }),
+        "https://cdn.example/not-found.jpg" => Ok(HttpResponse {
+            status: 404,
+            headers: HashMap::new(),
+            body: b"not found".to_vec(),
+        }),
+        "https://cdn.example/html-page.jpg" => Ok(HttpResponse {
+            status: 200,
+            headers: HashMap::from([(
+                "content-type".to_string(),
+                "text/html; charset=utf-8".to_string(),
+            )]),
+            body: b"<html>blocked</html>".to_vec(),
+        }),
+        "https://cdn.example/avif-photo.jpg" => Ok(HttpResponse {
+            status: 200,
+            headers: HashMap::from([("content-type".to_string(), "image/avif".to_string())]),
+            body: b"avif-bytes".to_vec(),
+        }),
+        "https://cdn.example/timeout.jpg" => Err(HttpError::transport("Timeout", "timed out")),
+        other => panic!("non-https or unexpected url fetched: {other}"),
+    });
+
+    let tg = Telegram::with_http("tok123", http.clone());
+    let urls = [
+        "http://cdn.example/insecure.jpg",
+        "file:///etc/passwd",
+        "",
+        "https://cdn.example/exact.jpg",
+        "https://cdn.example/too-big.jpg",
+        "https://cdn.example/empty.jpg",
+        "https://cdn.example/not-found.jpg",
+        "https://cdn.example/html-page.jpg",
+        "https://cdn.example/avif-photo.jpg",
+        "https://cdn.example/timeout.jpg",
+    ];
+    let results = tg.prefetch_photos(&urls);
+    assert_eq!(results.len(), urls.len());
+    assert!(results[0].is_none());
+    assert!(results[1].is_none());
+    assert!(results[2].is_none());
+    assert_eq!(results[3].as_ref().unwrap().bytes.len(), MAX_PHOTO_BYTES);
+    assert!(results[4].is_none());
+    assert!(results[5].is_none());
+    assert!(results[6].is_none());
+    assert!(results[7].is_none());
+    assert!(results[8].is_none());
+    assert!(results[9].is_none());
+
+    // Non-HTTPS / empty URLs must never reach the HTTP client.
+    let fetched: Vec<String> = http.requests().into_iter().map(|r| r.url).collect();
+    assert_eq!(fetched.len(), 7);
+    assert!(fetched.iter().all(|u| u.starts_with("https://")));
+}
+
+#[test]
+fn send_photo_bytes_encodes_multipart_wire_format() {
+    let http = MockHttp::new(|req| {
+        assert_eq!(method_of(req), "sendPhoto");
+        json_ok(json!({ "message_id": 77 }))
+    });
+    let tg = Telegram::with_http("tok123", http.clone());
+
+    let raw_bytes = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'\r', b'\n', 0xFF, 0xD9];
+    let photo = PrefetchedPhoto {
+        bytes: raw_bytes.clone(),
+        content_type: "image/webp".to_string(),
+        filename: "photo.webp".to_string(),
+    };
+    let buttons = vec![("✅ Pick".to_string(), "p1:0:0".to_string())];
+    let entity = strikethrough("Milk ₹30 ₹35", "₹35");
+
+    let id = tg
+        .send_photo_bytes(10, &photo, "Milk ₹30 ₹35", &buttons, Some(&[entity]))
+        .unwrap();
+    assert_eq!(id, 77);
+
+    // Second call with empty buttons and no entities should omit optional fields & use fresh boundary.
+    let id2 = tg
+        .send_photo_bytes(10, &photo, "Plain caption", &[], None)
+        .unwrap();
+    assert_eq!(id2, 77);
+
+    let reqs = http.requests();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0].method, HttpMethod::Post);
+    assert_eq!(reqs[0].url, "https://api.telegram.org/bottok123/sendPhoto");
+
+    let (b1, parts) = parse_multipart(&reqs[0]);
+    assert!(b1.starts_with("pantry-"));
+    assert_eq!(parts.len(), 5);
+
+    assert_eq!(
+        parts[0].headers["content-disposition"],
+        "form-data; name=\"chat_id\""
+    );
+    assert_eq!(parts[0].body, b"10");
+
+    assert_eq!(
+        parts[1].headers["content-disposition"],
+        "form-data; name=\"caption\""
+    );
+    assert_eq!(std::str::from_utf8(&parts[1].body).unwrap(), "Milk ₹30 ₹35");
+
+    assert_eq!(
+        parts[2].headers["content-disposition"],
+        "form-data; name=\"reply_markup\""
+    );
+    let rm: Value = serde_json::from_slice(&parts[2].body).unwrap();
+    assert_eq!(rm, keyboard(Some(&buttons)).unwrap());
+
+    assert_eq!(
+        parts[3].headers["content-disposition"],
+        "form-data; name=\"caption_entities\""
+    );
+    let ents: Value = serde_json::from_slice(&parts[3].body).unwrap();
+    assert_eq!(
+        ents,
+        json!([{ "type": "strikethrough", "offset": 9, "length": 3 }])
+    );
+
+    assert_eq!(
+        parts[4].headers["content-disposition"],
+        "form-data; name=\"photo\"; filename=\"photo.webp\""
+    );
+    assert_eq!(parts[4].headers["content-type"], "image/webp");
+    assert_eq!(parts[4].body, raw_bytes);
+
+    let (b2, parts2) = parse_multipart(&reqs[1]);
+    assert_ne!(b1, b2, "each multipart call should use a fresh boundary");
+    assert_eq!(parts2.len(), 3);
+    assert_eq!(
+        parts2[2].headers["content-disposition"],
+        "form-data; name=\"photo\"; filename=\"photo.webp\""
+    );
+}
+
+#[test]
+fn send_photo_bytes_redacts_token_and_falls_back_to_send_message() {
+    let secret = "987654321:SUPER_SECRET_MULTIPART_TOKEN";
+    let http = MockHttp::new(move |req| match method_of(req) {
+        "sendPhoto" => json_err(&format!("Bad Request with {secret}")),
+        "sendMessage" => json_ok(json!({ "message_id": 88 })),
+        _ => json_ok(json!(true)),
+    });
+    let tg = Telegram::with_http(secret, http.clone());
+    let photo = PrefetchedPhoto {
+        bytes: b"jpeg-bytes".to_vec(),
+        content_type: "image/jpeg".to_string(),
+        filename: "photo.jpg".to_string(),
+    };
+    let buttons = vec![("✅ Pick".to_string(), "p1:0:0".to_string())];
+    let entity = strikethrough("Milk ₹30 ₹35", "₹35");
+
+    let logged = Arc::new(Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::registry().with(LogCapture(Arc::clone(&logged)));
+    let id = tracing::subscriber::with_default(subscriber, || {
+        tg.send_photo_bytes(10, &photo, "Milk ₹30 ₹35", &buttons, Some(&[entity]))
+            .unwrap()
+    });
+    assert_eq!(id, 88);
+
+    let events = logged.lock().unwrap();
+    let photo_err = events
+        .iter()
+        .find(|(msg, _)| msg == "photo not shown")
+        .expect("expected 'photo not shown' log");
+    assert!(
+        !photo_err.1.contains(secret),
+        "token leaked in fallback log: {}",
+        photo_err.1
+    );
+    assert!(photo_err.1.contains("<redacted>"));
+
+    let reqs = http.requests();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(method_of(&reqs[0]), "sendPhoto");
+    assert_eq!(method_of(&reqs[1]), "sendMessage");
+    let fallback_form = parse_form(&reqs[1]);
+    assert_eq!(fallback_form["chat_id"], "10");
+    assert_eq!(fallback_form["text"], "Milk ₹30 ₹35");
+    assert!(fallback_form.contains_key("entities"));
+    assert!(fallback_form.contains_key("reply_markup"));
+
+    // Transport failure on both sendPhoto and fallback sendMessage must never leak the token.
+    let http_fail = MockHttp::new(|req| {
+        Err(HttpError::transport(
+            "Timeout",
+            format!("request to {} timed out", req.url),
+        ))
+    });
+    let tg_fail = Telegram::with_http(secret, http_fail);
+    let err = tg_fail
+        .send_photo_bytes(10, &photo, "Milk", &buttons, None)
+        .unwrap_err()
+        .to_string();
+    assert!(!err.contains(secret), "token leaked in error: {err}");
+    assert!(!err.contains("api.telegram.org"), "URL leaked: {err}");
 }

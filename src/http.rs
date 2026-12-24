@@ -58,10 +58,20 @@ impl HttpError {
     }
 }
 
+const DEFAULT_MAX_BODY_BYTES: u64 = 64 * 1024 * 1024;
+
 /// Transport-level HTTP client.
 /// Non-2xx HTTP status codes MUST be returned as `Ok(HttpResponse)`, NOT `Err(HttpError)`.
 pub trait HttpClient: Send + Sync {
     fn send(&self, req: HttpRequest) -> Result<HttpResponse, HttpError>;
+
+    /// Like [`send`](Self::send), bounding the response read so callers can cap memory on
+    /// untrusted/large responses. Reads at most `max_bytes + 1` bytes so callers can reject
+    /// oversized bodies without buffering the full stream.
+    fn send_limited(&self, req: HttpRequest, max_bytes: usize) -> Result<HttpResponse, HttpError> {
+        let _ = max_bytes;
+        self.send(req)
+    }
 }
 
 static CRYPTO_INIT: OnceLock<()> = OnceLock::new();
@@ -95,10 +105,13 @@ impl UreqHttpClient {
             agent: config.into(),
         }
     }
-}
 
-impl HttpClient for UreqHttpClient {
-    fn send(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
+    fn send_with_cap(
+        &self,
+        req: HttpRequest,
+        max_read: u64,
+        reject_content_length_over: Option<u64>,
+    ) -> Result<HttpResponse, HttpError> {
         let response = match req.method {
             HttpMethod::Get => {
                 let mut builder = self
@@ -138,12 +151,23 @@ impl HttpClient for UreqHttpClient {
             }
         }
 
-        // Allow up to 64 MiB (e.g. long Telegram voice/audio downloads).
+        if let Some(limit) = reject_content_length_over
+            && let Some(len) = headers
+                .get("content-length")
+                .and_then(|v| v.trim().parse::<u64>().ok())
+            && len > limit
+        {
+            return Err(HttpError::transport(
+                "ResponseTooLarge",
+                format!("content-length {len} exceeds {limit}"),
+            ));
+        }
+
         let mut body = Vec::new();
         response
             .into_body()
             .into_reader()
-            .take(64 * 1024 * 1024)
+            .take(max_read)
             .read_to_end(&mut body)
             .map_err(|e| HttpError::transport("IoError", e.to_string()))?;
 
@@ -152,6 +176,20 @@ impl HttpClient for UreqHttpClient {
             headers,
             body,
         })
+    }
+}
+
+impl HttpClient for UreqHttpClient {
+    fn send(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
+        self.send_with_cap(req, DEFAULT_MAX_BODY_BYTES, None)
+    }
+
+    fn send_limited(&self, req: HttpRequest, max_bytes: usize) -> Result<HttpResponse, HttpError> {
+        self.send_with_cap(
+            req,
+            (max_bytes as u64).saturating_add(1),
+            Some(max_bytes as u64),
+        )
     }
 }
 
@@ -189,5 +227,82 @@ mod tests {
     #[test]
     fn client_initializes_ring_provider() {
         let _ = UreqHttpClient::new();
+    }
+
+    #[test]
+    fn send_limited_rejects_large_content_length_and_caps_streaming_body() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let serve_once = |raw_response: Vec<u8>| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(&raw_response);
+            });
+            (format!("http://{addr}/img"), handle)
+        };
+
+        let client = UreqHttpClient::new();
+
+        // 1. Oversized Content-Length is rejected before buffering the body.
+        let (url1, h1) =
+            serve_once(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nhello".to_vec());
+        let err = client
+            .send_limited(
+                HttpRequest {
+                    method: HttpMethod::Get,
+                    url: url1,
+                    headers: Vec::new(),
+                    body: None,
+                    timeout: Duration::from_secs(5),
+                },
+                10,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind, "ResponseTooLarge");
+        h1.join().unwrap();
+
+        // 2. Without Content-Length, streaming body is capped at max_bytes + 1.
+        let mut raw = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_vec();
+        raw.extend_from_slice(&[b'x'; 50]);
+        let (url2, h2) = serve_once(raw);
+        let resp = client
+            .send_limited(
+                HttpRequest {
+                    method: HttpMethod::Get,
+                    url: url2,
+                    headers: Vec::new(),
+                    body: None,
+                    timeout: Duration::from_secs(5),
+                },
+                10,
+            )
+            .unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body.len(), 11);
+        h2.join().unwrap();
+
+        // 3. Exact max_bytes Content-Length succeeds without truncation.
+        let (url3, h3) =
+            serve_once(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n0123456789".to_vec());
+        let resp3 = client
+            .send_limited(
+                HttpRequest {
+                    method: HttpMethod::Get,
+                    url: url3,
+                    headers: Vec::new(),
+                    body: None,
+                    timeout: Duration::from_secs(5),
+                },
+                10,
+            )
+            .unwrap();
+        assert_eq!(resp3.status, 200);
+        assert_eq!(resp3.body, b"0123456789");
+        h3.join().unwrap();
     }
 }

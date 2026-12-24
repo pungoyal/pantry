@@ -32,7 +32,9 @@ use crate::shop::{
 };
 use crate::speech::{GeminiTranscriber, SpeechError, Transcribe};
 use crate::store;
-use crate::telegram::{Button, Telegram, TelegramApi, TelegramError, strikethrough};
+use crate::telegram::{
+    Button, PrefetchedPhoto, Telegram, TelegramApi, TelegramError, strikethrough,
+};
 
 pub const COMMANDS: &[(&str, &str)] = &[
     ("basket", "What is waiting to be ordered"),
@@ -157,6 +159,14 @@ fn basket_text(hh: &Household) -> String {
 
 fn base_name(text: &str) -> String {
     normalize(&strip_quantity(text))
+}
+
+fn choice_image(choice: &Choice) -> Option<&str> {
+    choice
+        .sizes
+        .iter()
+        .find(|p| !p.image.is_empty())
+        .map(|p| p.image.as_str())
 }
 
 fn touch_heartbeat(path: &Path) {
@@ -1999,8 +2009,24 @@ impl BotInner {
         let skip = vec![(skip_label.to_string(), format!("{pid}:{n}:x"))];
         let header_id = self.say(chat_id, &header, Some(&skip), None, None);
         self.record_pick_msg_id(chat_id, pid, n, false, header_id);
+        let image_urls: Vec<&str> = batch
+            .iter()
+            .map(|choice| choice_image(choice).unwrap_or(""))
+            .collect();
+        let prefetched = if image_urls.iter().any(|url| !url.is_empty()) {
+            self.deps.tg.prefetch_photos(&image_urls)
+        } else {
+            vec![None; batch.len()]
+        };
         for (i, choice) in batch.iter().enumerate() {
-            let card_id = self.offer(chat_id, choice, qty, &format!("{pid}:{n}:{}", start + i));
+            let photo = prefetched.get(i).and_then(Option::as_ref);
+            let card_id = self.offer(
+                chat_id,
+                choice,
+                qty,
+                &format!("{pid}:{n}:{}", start + i),
+                photo,
+            );
             self.record_pick_msg_id(chat_id, pid, n, false, card_id);
         }
         if total > CARDS {
@@ -2185,7 +2211,14 @@ impl BotInner {
         )
     }
 
-    fn offer(&self, chat_id: i64, choice: &Choice, qty: &Qty, data: &str) -> Option<i64> {
+    fn offer(
+        &self,
+        chat_id: i64,
+        choice: &Choice,
+        qty: &Qty,
+        data: &str,
+        prefetched: Option<&PrefetchedPhoto>,
+    ) -> Option<i64> {
         let mut caption = format!("{}\n", choice.name);
         let mut entities: Vec<Value> = Vec::new();
         for (n, p) in choice.sizes.iter().enumerate() {
@@ -2218,17 +2251,19 @@ impl BotInner {
         } else {
             Some(entities.as_slice())
         };
-        if let Some(image) = choice
-            .sizes
-            .iter()
-            .find(|p| !p.image.is_empty())
-            .map(|p| p.image.as_str())
-        {
-            return match self
-                .deps
-                .tg
-                .send_photo(chat_id, image, &caption, &buttons, entities_opt)
-            {
+        if let Some(image) = choice_image(choice) {
+            let res = match prefetched {
+                Some(photo) => {
+                    self.deps
+                        .tg
+                        .send_photo_bytes(chat_id, photo, &caption, &buttons, entities_opt)
+                }
+                None => self
+                    .deps
+                    .tg
+                    .send_photo(chat_id, image, &caption, &buttons, entities_opt),
+            };
+            return match res {
                 Ok(id) => Some(id),
                 Err(e) => {
                     tracing::warn!(to_chat_id = chat_id, error = %e, "telegram send failed");
@@ -3603,7 +3638,7 @@ impl Bot {
     }
 
     pub fn offer(&self, chat_id: i64, choice: &Choice, qty: &Qty, data: &str) -> Option<i64> {
-        self.inner.offer(chat_id, choice, qty, data)
+        self.inner.offer(chat_id, choice, qty, data, None)
     }
 
     pub fn reset_items(&self, chat_id: i64, hh: &Household, names: &[String]) {
