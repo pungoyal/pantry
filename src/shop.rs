@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use url::{Url, form_urlencoded};
 
-use crate::catalog::Product;
+use crate::catalog::{Product, normalize};
 use crate::fmt::{fmt_g, rupees_from_paise};
 use crate::http::{HttpClient, HttpMethod, HttpRequest, HttpResponse};
 use crate::store;
@@ -146,7 +146,7 @@ pub trait ShopSession: Send {
     ) -> Result<Cart, ShopError>;
     fn place(&mut self, rules: &Rules, cod: bool) -> Result<Option<String>, ShopError>;
     fn confirm(&mut self, placed: Option<&str>) -> bool;
-    fn past_orders(&mut self, limit: usize, detail_limit: usize) -> Vec<(Product, i64)>;
+    fn past_orders(&mut self, limit: usize, pages: usize) -> Vec<(String, i64)>;
 }
 
 pub trait ShopFactory: Send + Sync {
@@ -220,84 +220,20 @@ fn product_url(name: &str, variant: &str) -> String {
 }
 
 fn order_items(order: &Value) -> &[Value] {
-    for key in ["items", "products", "orderItems", "lineItems"] {
-        if let Some(val) = order.get(key)
-            && is_truthy(val)
+    for key in [
+        "productsNamesAndCounts",
+        "items",
+        "products",
+        "orderItems",
+        "lineItems",
+    ] {
+        if let Some(arr) = order.get(key).and_then(Value::as_array)
+            && !arr.is_empty()
         {
-            return val.as_array().map(Vec::as_slice).unwrap_or(&[]);
+            return arr.as_slice();
         }
     }
     &[]
-}
-
-fn past_product(item: &Value) -> Option<Product> {
-    let pv = item.get("productVariant").filter(|v| v.is_object());
-    let prod = item.get("product").filter(|v| v.is_object());
-    let variant = first_truthy_str(&[
-        item.get("productVariantId"),
-        item.get("variantId"),
-        pv.and_then(|v| v.get("id")),
-    ]);
-    let variant = variant.trim();
-    let name = first_truthy_str(&[
-        item.get("name"),
-        item.get("productName"),
-        prod.and_then(|v| v.get("name")),
-        pv.and_then(|v| v.get("name")),
-    ]);
-    let name = name.trim();
-    if variant.is_empty() || name.is_empty() {
-        return None;
-    }
-
-    let size_raw = first_truthy_str(&[
-        item.get("packSize"),
-        item.get("formattedPacksize"),
-        item.get("size"),
-        pv.and_then(|v| v.get("formattedPacksize")),
-        pv.and_then(|v| v.get("packSize")),
-    ]);
-    let size = clean_size(Some(&size_raw));
-
-    let price_int = first_truthy(&[
-        item.get("sellingPrice"),
-        item.get("price"),
-        pv.and_then(|v| v.get("sellingPrice")),
-    ])
-    .and_then(Value::as_i64);
-    let mrp_int =
-        first_truthy(&[item.get("mrp"), pv.and_then(|v| v.get("mrp"))]).and_then(Value::as_i64);
-    let price = match price_int {
-        Some(p) if p > 0 => rupees_from_paise(p),
-        _ => String::new(),
-    };
-    let mrp = match (mrp_int, price_int) {
-        (Some(m), Some(p)) if m > p => rupees_from_paise(m),
-        _ => String::new(),
-    };
-
-    let image = first_truthy_str(&[
-        item.get("imageUrl"),
-        item.get("image"),
-        pv.and_then(|v| v.get("imageUrl")),
-    ])
-    .replace("f-auto", "f-jpg");
-
-    let family = first_truthy_str(&[
-        item.get("productId"),
-        prod.and_then(|v| v.get("id")),
-        pv.and_then(|v| v.get("productId")),
-    ]);
-
-    Some(Product {
-        name: name.to_string(),
-        size,
-        url: product_url(name, variant),
-        price,
-        image,
-        mrp,
-        family,
-    })
 }
 
 fn is_cancelled(order: &Value) -> bool {
@@ -1279,90 +1215,84 @@ impl ShopSession for ZeptoSession {
         false
     }
 
-    fn past_orders(&mut self, limit: usize, detail_limit: usize) -> Vec<(Product, i64)> {
-        let reply = match self.tool(
-            "list_order_history",
-            true,
-            json!({"limit": limit, "pageNumber": 1}),
-        ) {
-            Ok(Some(v)) if is_truthy(&v) => v,
-            Ok(_) => return Vec::new(),
-            Err(e) => {
-                tracing::warn!(error = %e.logged, "past orders skipped");
-                return Vec::new();
+    fn past_orders(&mut self, limit: usize, pages: usize) -> Vec<(String, i64)> {
+        let mut orders: Vec<Value> = Vec::new();
+        let mut seen_ids: HashSet<String> = HashSet::new();
+        for page in 1..=pages {
+            let reply = match self.tool(
+                "list_order_history",
+                true,
+                json!({"limit": limit, "pageNumber": page}),
+            ) {
+                Ok(Some(v)) => v,
+                Ok(None) => break,
+                Err(e) => {
+                    tracing::warn!(error = %e.logged, page, "past orders skipped");
+                    break;
+                }
+            };
+            let Some(batch) = reply
+                .get("orders")
+                .and_then(Value::as_array)
+                .filter(|b| !b.is_empty())
+            else {
+                break;
+            };
+            let mut added = 0usize;
+            for o in batch {
+                let oid = first_truthy_str(&[o.get("id"), o.get("orderId")]);
+                if !oid.is_empty() && !seen_ids.insert(oid) {
+                    continue;
+                }
+                if !is_cancelled(o) {
+                    orders.push(o.clone());
+                }
+                added += 1;
             }
-        };
-
-        let orders: Vec<&Value> = reply
-            .get("orders")
-            .and_then(Value::as_array)
-            .map(|arr| arr.iter().filter(|o| !is_cancelled(o)).collect())
-            .unwrap_or_default();
-
-        let mut products: IndexMap<String, Product> = IndexMap::new();
-        let mut counts: HashMap<String, i64> = HashMap::new();
-        let mut recency: HashMap<String, usize> = HashMap::new();
-        let mut details_ok = true;
-        let mut details_fetched = 0usize;
-
-        for (idx, order) in orders.iter().enumerate() {
-            let mut items: Vec<Value> = order_items(order).to_vec();
-            if items.is_empty()
-                && details_ok
-                && details_fetched < detail_limit
-                && let Some(oid) = first_truthy(&[order.get("id"), order.get("orderId")])
-            {
-                details_fetched += 1;
-                match self.tool("get_order_details", true, json!({"orderId": oid})) {
-                    Ok(Some(detail)) => {
-                        let from_detail = order_items(&detail);
-                        if !from_detail.is_empty() {
-                            items = from_detail.to_vec();
-                        } else if let Some(inner) = detail.get("order") {
-                            items = order_items(inner).to_vec();
-                        }
-                    }
-                    Ok(None) => {
-                        details_ok = false;
-                    }
-                    Err(e) => {
-                        tracing::warn!(error = %e.logged, "order details skipped");
-                        details_ok = false;
-                    }
-                }
-            }
-
-            let mut seen: HashSet<String> = HashSet::new();
-            for raw in &items {
-                if !raw.is_object() {
-                    continue;
-                }
-                let Some(p) = past_product(raw) else {
-                    continue;
-                };
-                let vid = p.variant().to_string();
-                if !seen.insert(vid.clone()) {
-                    continue;
-                }
-                products.entry(vid.clone()).or_insert(p);
-                recency.entry(vid.clone()).or_insert(idx);
-                *counts.entry(vid).or_insert(0) += 1;
+            if added == 0 {
+                break;
             }
         }
 
-        let mut ranked: Vec<String> = products.keys().cloned().collect();
-        ranked.sort_by_key(|v| (std::cmp::Reverse(counts[v]), recency[v]));
+        let mut names: IndexMap<String, String> = IndexMap::new();
+        let mut counts: HashMap<String, i64> = HashMap::new();
+        let mut recency: HashMap<String, usize> = HashMap::new();
+
+        for (idx, order) in orders.iter().enumerate() {
+            let mut seen: HashSet<String> = HashSet::new();
+            for raw in order_items(order) {
+                if !raw.is_object() {
+                    continue;
+                }
+                let name_raw = first_truthy_str(&[
+                    raw.get("name"),
+                    raw.get("productName"),
+                    raw.get("product_name"),
+                ]);
+                let name = name_raw.trim();
+                let key = normalize(name);
+                if key.is_empty() || !seen.insert(key.clone()) {
+                    continue;
+                }
+                names.entry(key.clone()).or_insert_with(|| name.to_string());
+                recency.entry(key.clone()).or_insert(idx);
+                *counts.entry(key).or_insert(0) += 1;
+            }
+        }
+
+        let mut ranked: Vec<String> = names.keys().cloned().collect();
+        ranked.sort_by_key(|k| (std::cmp::Reverse(counts[k]), recency[k]));
         tracing::info!(
             orders = orders.len(),
-            variants = ranked.len(),
+            products = ranked.len(),
             "past orders read"
         );
         ranked
             .into_iter()
-            .map(|v| {
-                let count = counts[&v];
-                let product = products.shift_remove(&v).expect("key exists in products");
-                (product, count)
+            .map(|k| {
+                let count = counts[&k];
+                let name = names.shift_remove(&k).expect("key exists in names");
+                (name, count)
             })
             .collect()
     }

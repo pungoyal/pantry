@@ -16,7 +16,8 @@ use serde_json::{Map, Value, json};
 
 use crate::accounts::{Accounts, Household, HouseholdUpdate};
 use crate::catalog::{
-    Choice, Product, Qty, combine, grouped, normalize, plan, same_product, shown,
+    Choice, Product, Qty, combine, grouped, measure, normalize, plan, shown, size_of,
+    strip_quantity,
 };
 use crate::config::Config;
 use crate::fmt::{capitalize_first, fmt_g};
@@ -27,8 +28,7 @@ use crate::intent::{
 use crate::logs::{self, LogContext};
 use crate::orders;
 use crate::shop::{
-    Address, LoginFactory, ShopError, ShopFactory, ShopSession, Stock, ZeptoFactory,
-    ZeptoLoginFactory,
+    Address, LoginFactory, ShopError, ShopFactory, ShopSession, ZeptoFactory, ZeptoLoginFactory,
 };
 use crate::speech::{SpeechError, Transcribe, WhisperTranscriber};
 use crate::store;
@@ -77,7 +77,8 @@ pub const NOT_REACHED: &str =
 pub const KEEP_SECS: f64 = 86400.0;
 
 const PAST_ORDERS_LIMIT: usize = 20;
-const PAST_ORDERS_DETAIL_LIMIT: usize = 10;
+const PAST_ORDERS_PAGES: usize = 3;
+const SEARCH_FETCH_LIMIT: usize = 24;
 
 /// One-time reply keyboard offering to connect a shop account.
 pub fn connect_button() -> Value {
@@ -161,21 +162,8 @@ fn basket_text(hh: &Household) -> String {
     lines.join("\n")
 }
 
-/// Groups past variants by product; first size is the most-ordered variant, sorted by total orders.
-fn group_past(past: Vec<(Product, i64)>) -> Vec<(Choice, i64)> {
-    let mut groups: Vec<(Choice, i64, usize)> = Vec::new();
-    for (idx, (p, count)) in past.into_iter().enumerate() {
-        if let Some(same) = groups.iter_mut().find(|g| same_product(&g.0.sizes[0], &p)) {
-            if same.0.sizes.iter().all(|s| p.variant() != s.variant()) {
-                same.0.sizes.push(p);
-            }
-            same.1 += count;
-        } else {
-            groups.push((Choice::new(p.base_name(), vec![p]), count, idx));
-        }
-    }
-    groups.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
-    groups.into_iter().map(|(c, total, _)| (c, total)).collect()
+fn base_name(text: &str) -> String {
+    normalize(&strip_quantity(text))
 }
 
 fn touch_heartbeat(path: &Path) {
@@ -1053,8 +1041,7 @@ impl BotInner {
             }
             Job::ResetCmd { chat_id, arg, .. } => {
                 let hh = household.expect("household resolved");
-                self.reset_cmd(chat_id, &hh, &arg);
-                Ok(())
+                self.reset_cmd(chat_id, &hh, &arg)
             }
             Job::Voice {
                 chat_id,
@@ -1087,8 +1074,7 @@ impl BotInner {
                 ..
             } => {
                 let hh = household.expect("household resolved");
-                self.reset_button(chat_id, message_id, &hh, &key);
-                Ok(())
+                self.reset_button(chat_id, message_id, &hh, &key)
             }
             Job::Order {
                 chat_id,
@@ -1636,10 +1622,17 @@ impl BotInner {
         if r.clear_basket {
             self.clear(chat_id, &hh);
         }
+        let mut skip_past = HashSet::new();
         if r.reset_all {
             self.reset_all(chat_id, &hh);
         } else if !r.reset.is_empty() {
-            self.reset(chat_id, &hh, &r.reset);
+            let catalog = hh.catalog();
+            let add_keys: HashSet<String> = r
+                .add
+                .iter()
+                .map(|(n, _)| catalog.lookup(n).unwrap_or_else(|| normalize(n)))
+                .collect();
+            skip_past = self.reset(chat_id, &hh, &r.reset, &add_keys)?;
         }
         let checks = if !r.change.is_empty() {
             self.change_basket(chat_id, &hh, &r.change, false)
@@ -1647,8 +1640,7 @@ impl BotInner {
             Vec::new()
         };
         if !r.add.is_empty() || !checks.is_empty() {
-            let when = if r.now { "now" } else { "hold" };
-            return self.add(chat_id, &hh, &r.add, when, address, checks);
+            return self.add(chat_id, &hh, &r, address, checks, &skip_past);
         }
         if let Some((ref aid, ref alabel)) = address
             && !hh.ledger().basket().is_empty()
@@ -1787,24 +1779,20 @@ impl BotInner {
         z: &mut dyn ShopSession,
         name: &str,
         live: &[Product],
-        past: &[(Choice, i64)],
+        past: &[(String, i64)],
     ) -> Result<Option<Choice>, ShopError> {
-        let live_variants: HashSet<&str> = live.iter().map(Product::variant).collect();
+        let live_bases: HashSet<String> = live.iter().map(|lp| base_name(&lp.name)).collect();
         let norm_name = normalize(name);
         let tokens: Vec<&str> = norm_name.split_whitespace().collect();
-        let plausible: Vec<(Choice, i64)> = past
+        let plausible: Vec<(String, i64)> = past
             .iter()
-            .filter(|(choice, _)| {
-                choice
-                    .sizes
-                    .iter()
-                    .any(|p| live_variants.contains(p.variant()))
-                    || live.iter().any(|lp| same_product(&choice.sizes[0], lp))
+            .filter(|(past_name, _)| {
+                live_bases.contains(&base_name(past_name))
                     || (!tokens.is_empty() && {
-                        let choice_norm = normalize(&choice.name);
+                        let past_norm = normalize(past_name);
                         tokens
                             .iter()
-                            .any(|t| choice_norm.split_whitespace().any(|w| w.starts_with(t)))
+                            .any(|t| past_norm.split_whitespace().any(|w| w.starts_with(t)))
                     })
             })
             .take(PICK_CANDIDATES)
@@ -1814,32 +1802,44 @@ impl BotInner {
             return Ok(None);
         }
         for idx in self.deps.decide.match_past(name, &plausible) {
-            let Some((choice, _)) = plausible.get(idx) else {
+            let Some((past_name, _)) = plausible.get(idx) else {
                 continue;
             };
-            let mut usual = choice.sizes[0].clone();
-            if let Some(live_usual) = live.iter().find(|lp| lp.variant() == usual.variant()) {
-                usual = live_usual.clone();
-            } else if matches!(z.stock(&usual)?, Stock::Available(_)) {
-                let live_price = z.price(&usual);
-                if !live_price.is_empty() {
-                    usual.price = live_price;
+            let base = base_name(past_name);
+            let base_words: HashSet<&str> = base.split_whitespace().collect();
+            let mut hits: Vec<Product> = live
+                .iter()
+                .filter(|lp| base_name(&lp.name) == base)
+                .cloned()
+                .collect();
+            if hits.is_empty() {
+                let found = z.search(past_name, PICK_CANDIDATES)?;
+                hits = found
+                    .iter()
+                    .filter(|lp| base_name(&lp.name) == base)
+                    .cloned()
+                    .collect();
+                if hits.is_empty() {
+                    hits = found
+                        .into_iter()
+                        .filter(|lp| {
+                            let lp_base = base_name(&lp.name);
+                            let w: HashSet<&str> = lp_base.split_whitespace().collect();
+                            !w.is_empty() && (base_words.is_subset(&w) || w.is_subset(&base_words))
+                        })
+                        .collect();
                 }
-            } else {
+            }
+            if hits.is_empty() {
                 continue;
             }
-            let mut sizes = vec![usual.clone()];
-            let mut seen: HashSet<String> = HashSet::from([usual.variant().to_string()]);
-            for p in live
-                .iter()
-                .filter(|lp| same_product(lp, &usual))
-                .chain(choice.sizes[1..].iter())
-            {
-                if seen.insert(p.variant().to_string()) {
-                    sizes.push(p.clone());
-                }
+            let mut choice = grouped(&hits, 1).swap_remove(0);
+            if let Some(want) = measure(past_name) {
+                choice
+                    .sizes
+                    .sort_by_key(|p| size_of(p) != Some(want.clone()));
             }
-            return Ok(Some(Choice::new(choice.name.clone(), sizes)));
+            return Ok(Some(choice));
         }
         Ok(None)
     }
@@ -1848,13 +1848,14 @@ impl BotInner {
         self: &Arc<Self>,
         chat_id: i64,
         hh: &Household,
-        items: &[(String, Qty)],
-        when: &str,
+        r: &Request,
         address: Option<(String, String)>,
         mut checks: Vec<Check>,
+        skip_past: &HashSet<String>,
     ) -> Result<(), JobError> {
+        let when = if r.now { "now" } else { "hold" };
         let catalog = hh.catalog();
-        let planned = plan(items, &catalog);
+        let planned = plan(&r.add, &catalog);
         let mut found: Vec<(String, Qty, Vec<Choice>)> = Vec::new();
         let mut auto_ready: Vec<(String, Qty)> = Vec::new();
         let mut auto_picked: IndexMap<String, Product> = IndexMap::new();
@@ -1863,12 +1864,12 @@ impl BotInner {
             let need_past = planned
                 .to_pick
                 .iter()
-                .any(|(name, _)| !catalog.is_reset(name));
+                .any(|(name, _)| !skip_past.contains(name));
             let searched = {
                 let mut z = self.deps.shop.open(&hh.state_file())?;
                 z.deliver_to(&hh.address_id)?;
                 let past = if need_past {
-                    group_past(z.past_orders(PAST_ORDERS_LIMIT, PAST_ORDERS_DETAIL_LIMIT))
+                    z.past_orders(PAST_ORDERS_LIMIT, PAST_ORDERS_PAGES)
                 } else {
                     Vec::new()
                 };
@@ -1880,8 +1881,8 @@ impl BotInner {
                         auto_ready.push((key, qty));
                         continue;
                     }
-                    let live = z.search(&name, PICK_CANDIDATES)?;
-                    if !catalog.is_reset(&name)
+                    let live = z.search(&name, SEARCH_FETCH_LIMIT)?;
+                    if !skip_past.contains(&name)
                         && !past.is_empty()
                         && let Some(picked) =
                             self.match_from_past(z.as_mut(), &name, &live, &past)?
@@ -1898,7 +1899,13 @@ impl BotInner {
             found = searched
                 .into_iter()
                 .map(|(name, qty, cs)| {
-                    let ranked = self.deps.decide.rank_picks(&name, &qty, &cs, CARDS);
+                    let ranked = if cs.is_empty() {
+                        Vec::new()
+                    } else {
+                        self.deps
+                            .decide
+                            .rank_picks(&name, &qty, &cs, cs.len(), Some(CARDS))
+                    };
                     (name, qty, ranked)
                 })
                 .collect();
@@ -1979,6 +1986,63 @@ impl BotInner {
         Ok(())
     }
 
+    fn send_ask(&self, chat_id: i64, pid: &str, n: usize, ask: &Ask, page: usize) {
+        let name = &ask.spoken;
+        let qty = &ask.qty;
+        let choices = &ask.choices;
+        let start = page * CARDS;
+        let end = (start + CARDS).min(choices.len());
+        let batch = &choices[start..end];
+        let total = choices.len();
+        let pages = if total > CARDS {
+            format!(" ({}–{} of {total})", start + 1, start + batch.len())
+        } else {
+            String::new()
+        };
+        let (header, skip_label) = if qty.is_zero() {
+            let h = if !pages.is_empty() {
+                format!("Choose new product for \"{name}\"{pages}:")
+            } else {
+                format!("Choose new product for \"{name}\":")
+            };
+            (h, "Cancel")
+        } else {
+            let h = if !pages.is_empty() {
+                format!("Which \"{name}\" ({}){pages}?", shown(qty))
+            } else {
+                format!("Which \"{name}\" ({})?", shown(qty))
+            };
+            (h, "Skip this item")
+        };
+        let skip = vec![(skip_label.to_string(), format!("{pid}:{n}:x"))];
+        let header_id = self.say(chat_id, &header, Some(&skip), None, None);
+        self.record_pick_msg_id(chat_id, pid, n, false, header_id);
+        for (i, choice) in batch.iter().enumerate() {
+            let card_id = self.offer(chat_id, choice, qty, &format!("{pid}:{n}:{}", start + i));
+            self.record_pick_msg_id(chat_id, pid, n, false, card_id);
+        }
+        if total > CARDS {
+            let mut nav: Vec<Button> = Vec::new();
+            if page > 0 {
+                nav.push((
+                    "⬅️ Previous".to_string(),
+                    format!("{pid}:{n}:p{}", page - 1),
+                ));
+            }
+            if start + CARDS < total {
+                nav.push(("Next ➡️".to_string(), format!("{pid}:{n}:p{}", page + 1)));
+            }
+            let nav_id = self.say(
+                chat_id,
+                &format!("More options for \"{name}\":"),
+                Some(&nav),
+                None,
+                None,
+            );
+            self.record_pick_msg_id(chat_id, pid, n, false, nav_id);
+        }
+    }
+
     fn start_picking(
         &self,
         chat_id: i64,
@@ -1988,6 +2052,12 @@ impl BotInner {
         when: &str,
         address: Option<(String, String)>,
     ) {
+        let when_priority = |w: &str| match w {
+            "save" => 0u8,
+            "hold" => 1,
+            "now" => 2,
+            _ => 1,
+        };
         let now = now_epoch_secs();
         let pick_wait = self.deps.pick_wait_duration.as_secs_f64();
         let (pid, stale, asks_to_send, checks_to_send) = {
@@ -2015,7 +2085,9 @@ impl BotInner {
             }
             let pid = live_pid.unwrap_or_else(|| {
                 let id = hex::encode(rand::random::<[u8; 4]>());
-                st.picking.insert(id.clone(), Picking::new(chat_id, &hh.id));
+                let mut p = Picking::new(chat_id, &hh.id);
+                p.when = when.to_string();
+                st.picking.insert(id.clone(), p);
                 id
             });
             let picking = st.picking.get_mut(&pid).expect("picking inserted");
@@ -2023,7 +2095,7 @@ impl BotInner {
             let start_ask = picking.numbered;
             for (offset, ask) in asks.into_iter().enumerate() {
                 let n = start_ask + offset;
-                asks_to_send.push((n, ask.spoken.clone(), ask.qty.clone(), ask.choices.clone()));
+                asks_to_send.push((n, ask.clone()));
                 picking.asks.insert(n, ask);
             }
             let mut checks_to_send = Vec::with_capacity(checks.len());
@@ -2034,9 +2106,7 @@ impl BotInner {
                 picking.checks.insert(n, check);
             }
             picking.numbered += asks_to_send.len() + checks_to_send.len();
-            if picking.when == "now" || when == "now" {
-                picking.when = "now".to_string();
-            } else {
+            if when_priority(when) > when_priority(&picking.when) {
                 picking.when = when.to_string();
             }
             if let Some(addr) = address {
@@ -2060,20 +2130,8 @@ impl BotInner {
             }
         }
 
-        for (n, name, qty, choices) in asks_to_send {
-            let skip = vec![("Skip this item".to_string(), format!("{pid}:{n}:x"))];
-            let header_id = self.say(
-                chat_id,
-                &format!("Which \"{name}\" ({})?", shown(&qty)),
-                Some(&skip),
-                None,
-                None,
-            );
-            self.record_pick_msg_id(chat_id, &pid, n, false, header_id);
-            for (i, choice) in choices.iter().enumerate() {
-                let card_id = self.offer(chat_id, choice, &qty, &format!("{pid}:{n}:{i}"));
-                self.record_pick_msg_id(chat_id, &pid, n, false, card_id);
-            }
+        for (n, ask) in asks_to_send {
+            self.send_ask(chat_id, &pid, n, &ask, 0);
         }
 
         for (n, check) in checks_to_send {
@@ -2272,9 +2330,11 @@ impl BotInner {
             return;
         };
 
+        let mut page_turn: Option<(i64, Ask, usize, Vec<Option<i64>>)> = None;
         let mut follow_check: Option<Check> = None;
         let mut settled_picking: Option<Picking> = None;
-        let (chat_id, name, result, ids) = {
+        let mut resolved: Option<(i64, String, String, Vec<Option<i64>>)> = None;
+        {
             let mut st = self.lock_state();
             let Some(picking) = st.picking.get_mut(pid) else {
                 tracing::info!(reason = "stale or already answered", "pick ignored");
@@ -2285,87 +2345,122 @@ impl BotInner {
                 return;
             }
             let chat_id = picking.chat_id;
-            let (name, result, ids) = if checking {
-                let Some(c) = picking.checks.shift_remove(&n) else {
+            if !checking && let Some(page_str) = choice.strip_prefix('p') {
+                let Ok(page) = page_str.parse::<usize>() else {
+                    return;
+                };
+                let Some(ask) = picking.asks.get_mut(&n) else {
                     tracing::info!(reason = "stale or already answered", "pick ignored");
                     return;
                 };
-                let qty = match choice {
-                    "a" => Some(c.asked.clone()),
-                    "u" => Some(c.usual.clone()),
-                    _ => None,
-                };
-                let result = match &qty {
-                    None => "✖ skipped".to_string(),
-                    Some(q) => format!("✔ {}", shown(q)),
-                };
-                if let Some(q) = qty {
-                    if c.change {
-                        picking.changed.push((c.item.clone(), q));
-                    } else {
-                        picking.picked.push((c.item.clone(), q));
-                    }
+                if page * CARDS >= ask.choices.len() {
+                    return;
                 }
-                (c.item, result, c.ids)
+                let old_ids = std::mem::take(&mut ask.ids);
+                let ask_snapshot = ask.clone();
+                picking.started = now_epoch_secs();
+                page_turn = Some((chat_id, ask_snapshot, page, old_ids));
             } else {
-                let Some(ask) = picking.asks.shift_remove(&n) else {
-                    tracing::info!(reason = "stale or already answered", "pick ignored");
-                    return;
-                };
-                let mut result = "✖ skipped".to_string();
-                if choice != "x" {
-                    let (i_str, size_str) = match choice.split_once('.') {
-                        Some((i, s)) => (i, Some(s)),
-                        None => (choice, None),
+                let (name, result, ids) = if checking {
+                    let Some(c) = picking.checks.shift_remove(&n) else {
+                        tracing::info!(reason = "stale or already answered", "pick ignored");
+                        return;
                     };
-                    if let Ok(i) = i_str.parse::<usize>()
-                        && let Some(picked) = ask.choices.get(i)
-                    {
-                        let pack = match size_str {
-                            Some(s) => s
-                                .parse::<usize>()
-                                .ok()
-                                .and_then(|si| picked.sizes.get(si))
-                                .cloned(),
-                            None => orders::usual_pack(picked, &ask.qty),
-                        };
-                        let key = hh.catalog().learn(&ask.spoken, picked, pack.as_ref());
-                        result = match (size_str, &pack) {
-                            (Some(_), Some(p)) => format!("✔ {} {}", picked.name, p.size),
-                            _ => format!("✔ {}", picked.name),
-                        };
-                        if let Some(usual) = orders::unusual(hh, &key, &ask.qty) {
-                            let check = Check {
-                                item: key,
-                                asked: ask.qty,
-                                usual,
-                                change: false,
-                                ids: Vec::new(),
-                            };
-                            picking.checks.insert(n, check.clone());
-                            follow_check = Some(check);
+                    let qty = match choice {
+                        "a" => Some(c.asked.clone()),
+                        "u" => Some(c.usual.clone()),
+                        _ => None,
+                    };
+                    let result = match &qty {
+                        None => "✖ skipped".to_string(),
+                        Some(q) => format!("✔ {}", shown(q)),
+                    };
+                    if let Some(q) = qty {
+                        if c.change {
+                            picking.changed.push((c.item.clone(), q));
                         } else {
-                            picking.picked.push((key, ask.qty));
+                            picking.picked.push((c.item.clone(), q));
                         }
                     }
-                }
-                (ask.spoken, result, ask.ids)
-            };
-            let remaining = picking.asks.len() + picking.checks.len();
-            let done = remaining == 0;
-            tracing::info!(
-                remaining = remaining,
-                "{}",
-                if choice != "x" {
-                    "item picked"
+                    (c.item, result, c.ids)
                 } else {
-                    "item skipped"
+                    let Some(ask) = picking.asks.shift_remove(&n) else {
+                        tracing::info!(reason = "stale or already answered", "pick ignored");
+                        return;
+                    };
+                    let mut result = if ask.qty.is_zero() {
+                        "✖ cancelled".to_string()
+                    } else {
+                        "✖ skipped".to_string()
+                    };
+                    if choice != "x" {
+                        let (i_str, size_str) = match choice.split_once('.') {
+                            Some((i, s)) => (i, Some(s)),
+                            None => (choice, None),
+                        };
+                        if let Ok(i) = i_str.parse::<usize>()
+                            && let Some(picked) = ask.choices.get(i)
+                        {
+                            let pack = match size_str {
+                                Some(s) => s
+                                    .parse::<usize>()
+                                    .ok()
+                                    .and_then(|si| picked.sizes.get(si))
+                                    .cloned(),
+                                None => orders::usual_pack(picked, &ask.qty),
+                            };
+                            let key = hh.catalog().learn(&ask.spoken, picked, pack.as_ref());
+                            result = match (size_str, &pack) {
+                                (Some(_), Some(p)) => format!("✔ {} {}", picked.name, p.size),
+                                _ => format!("✔ {}", picked.name),
+                            };
+                            if ask.qty.is_zero() {
+                                result.push_str(" (saved)");
+                            } else if let Some(usual) = orders::unusual(hh, &key, &ask.qty) {
+                                let check = Check {
+                                    item: key,
+                                    asked: ask.qty,
+                                    usual,
+                                    change: false,
+                                    ids: Vec::new(),
+                                };
+                                picking.checks.insert(n, check.clone());
+                                follow_check = Some(check);
+                            } else {
+                                picking.picked.push((key, ask.qty));
+                            }
+                        }
+                    }
+                    (ask.spoken, result, ask.ids)
+                };
+                let remaining = picking.asks.len() + picking.checks.len();
+                let done = remaining == 0;
+                tracing::info!(
+                    remaining = remaining,
+                    "{}",
+                    if choice != "x" {
+                        "item picked"
+                    } else {
+                        "item skipped"
+                    }
+                );
+                if done {
+                    settled_picking = st.picking.shift_remove(pid);
                 }
-            );
-            if done {
-                settled_picking = st.picking.shift_remove(pid);
+                resolved = Some((chat_id, name, result, ids));
             }
-            (chat_id, name, result, ids)
+        }
+
+        if let Some((chat_id, ask, page, old_ids)) = page_turn {
+            for mid in old_ids.iter().flatten() {
+                self.deps.tg.remove_buttons(chat_id, *mid);
+            }
+            self.send_ask(chat_id, pid, n, &ask, page);
+            self.save();
+            return;
+        }
+        let Some((chat_id, name, result, ids)) = resolved else {
+            return;
         };
 
         self.save();
@@ -2406,6 +2501,9 @@ impl BotInner {
             .into_iter()
             .filter(|(k, _)| !catalog.choices(k).is_empty())
             .collect();
+        if picking.when == "save" && picked.is_empty() && picking.changed.is_empty() {
+            return Ok(());
+        }
         if !picked.is_empty()
             || picking.when == "now"
             || (!hh.ledger().basket().is_empty() && picking.changed.is_empty())
@@ -2466,13 +2564,13 @@ impl BotInner {
         }
     }
 
-    fn reset_cmd(&self, chat_id: i64, hh: &Household, arg: &str) {
+    fn reset_cmd(&self, chat_id: i64, hh: &Household, arg: &str) -> Result<(), JobError> {
         let arg = arg.trim();
         if arg.is_empty() {
             let saved = hh.catalog().saved();
             if saved.is_empty() {
                 self.tell(chat_id, "No saved products to reset.");
-                return;
+                return Ok(());
             }
             let lines: Vec<String> = saved
                 .iter()
@@ -2501,25 +2599,39 @@ impl BotInner {
                 Some(buttons.as_slice())
             };
             self.say(chat_id, &text, buttons_opt, None, None);
-            return;
+            return Ok(());
         }
         if normalize(arg) == "all" {
             self.reset_all(chat_id, hh);
-            return;
+            return Ok(());
         }
-        self.reset(chat_id, hh, &[arg.to_string()]);
+        self.reset(chat_id, hh, &[arg.to_string()], &HashSet::new())?;
+        Ok(())
     }
 
-    fn reset_button(&self, chat_id: i64, message_id: i64, hh: &Household, key: &str) {
+    fn reset_button(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        hh: &Household,
+        key: &str,
+    ) -> Result<(), JobError> {
         self.deps.tg.remove_buttons(chat_id, message_id);
         if key.is_empty() {
             self.reset_all(chat_id, hh);
         } else {
-            self.reset(chat_id, hh, &[key.to_string()]);
+            self.reset(chat_id, hh, &[key.to_string()], &HashSet::new())?;
         }
+        Ok(())
     }
 
-    fn reset(&self, chat_id: i64, hh: &Household, names: &[String]) {
+    fn reset(
+        &self,
+        chat_id: i64,
+        hh: &Household,
+        names: &[String],
+        defer_keys: &HashSet<String>,
+    ) -> Result<HashSet<String>, ShopError> {
         let catalog = hh.catalog();
         let mut done: Vec<String> = Vec::new();
         let mut missing: Vec<String> = Vec::new();
@@ -2536,19 +2648,50 @@ impl BotInner {
             let keys: HashSet<String> = done.iter().cloned().collect();
             self.drop_from_basket(chat_id, hh, &keys);
             tracing::info!(count = done.len(), "variants reset");
-            let joined = done
-                .iter()
-                .map(|k| format!("\"{k}\""))
-                .collect::<Vec<_>>()
-                .join(", ");
-            self.tell(
-                chat_id,
-                &format!("Reset {joined}. Next time you ask, I'll show you options to pick."),
-            );
+            let to_show: Vec<&String> = done.iter().filter(|k| !defer_keys.contains(*k)).collect();
+            if !to_show.is_empty() {
+                let searched = {
+                    let mut z = self.deps.shop.open(&hh.state_file())?;
+                    z.deliver_to(&hh.address_id)?;
+                    let mut out = Vec::with_capacity(to_show.len());
+                    for k in to_show {
+                        let found = z.search(k, SEARCH_FETCH_LIMIT)?;
+                        out.push((k.clone(), grouped(&found, PICK_CANDIDATES)));
+                    }
+                    out
+                };
+                let mut asks = Vec::new();
+                for (k, cs) in searched {
+                    let ranked = if cs.is_empty() {
+                        Vec::new()
+                    } else {
+                        self.deps
+                            .decide
+                            .rank_picks(&k, &Qty::Packs(0), &cs, cs.len(), Some(CARDS))
+                    };
+                    if !ranked.is_empty() {
+                        asks.push(Ask {
+                            spoken: k,
+                            qty: Qty::Packs(0),
+                            choices: ranked,
+                            ids: Vec::new(),
+                        });
+                    } else {
+                        self.tell(
+                            chat_id,
+                            &format!("Reset \"{k}\", but couldn't find options for it right now."),
+                        );
+                    }
+                }
+                if !asks.is_empty() {
+                    self.start_picking(chat_id, hh, asks, Vec::new(), "save", None);
+                }
+            }
         }
         for name in missing {
             self.tell(chat_id, &format!("No saved product for \"{name}\"."));
         }
+        Ok(done.into_iter().collect())
     }
 
     fn reset_all(&self, chat_id: i64, hh: &Household) {
@@ -2562,7 +2705,7 @@ impl BotInner {
         tracing::info!(count = done.len(), all = true, "variants reset");
         self.tell(
             chat_id,
-            "Reset all saved products. Next time you ask for an item, I'll show you options to pick.",
+            "Cleared all saved preferences. Next time you ask for an item, I'll check your past orders.",
         );
     }
 
@@ -2781,8 +2924,8 @@ impl BotInner {
                 basket_text(hh)
             );
             let msg = format!("{text}\n{details}").trim().to_string();
-            self.offer_now(chat_id, hh, &msg);
             self.hold(chat_id, hh, self.deps.hold_duration);
+            self.offer_now(chat_id, hh, &msg);
             return Ok(());
         } else if out.asking_first {
             let msg = format!(
@@ -3474,7 +3617,7 @@ impl Bot {
     }
 
     pub fn reset_items(&self, chat_id: i64, hh: &Household, names: &[String]) {
-        self.inner.reset(chat_id, hh, names);
+        let _ = self.inner.reset(chat_id, hh, names, &HashSet::new());
     }
 
     pub fn settled(&self, chat_id: i64, hh: &Household, picking: Picking) {

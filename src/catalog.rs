@@ -405,18 +405,6 @@ impl Catalog {
             .collect()
     }
 
-    pub fn is_reset(&self, name: &str) -> bool {
-        let items = self.load();
-        let Some(key) = build_index(&items).get(&normalize(name)).cloned() else {
-            return false;
-        };
-        items
-            .get(&key)
-            .and_then(|e| e.get("reset"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-    }
-
     /// Items with a remembered product: `(key, first choice)`, sorted by key.
     pub fn saved(&self) -> Vec<(String, Choice)> {
         let items = self.load();
@@ -435,7 +423,7 @@ impl Catalog {
         out
     }
 
-    /// Clears the saved product for `name` (or its alias) and marks it reset.
+    /// Clears the saved product for `name` (or its alias), preserving aliases.
     pub fn reset(&self, name: &str) -> Option<String> {
         store::edit_map(&self.path, Map::new(), |items| {
             let key = build_index(items).get(&normalize(name)).cloned()?;
@@ -444,15 +432,15 @@ impl Catalog {
             }
             if let Some(obj) = items.get_mut(&key).and_then(Value::as_object_mut) {
                 obj.insert("choices".to_string(), Value::Array(Vec::new()));
-                obj.insert("reset".to_string(), Value::Bool(true));
                 obj.remove("options");
+                obj.remove("reset");
             }
             Some(key)
         })
         .expect("failed to write catalog")
     }
 
-    /// Clears all saved products and marks them reset.
+    /// Clears all saved products, preserving aliases.
     pub fn reset_all(&self) -> Vec<String> {
         let mut reset_keys = store::edit_map(&self.path, Map::new(), |items| {
             let mut keys = Vec::new();
@@ -460,8 +448,8 @@ impl Catalog {
                 if !entry_choices(entry).is_empty() {
                     if let Some(obj) = entry.as_object_mut() {
                         obj.insert("choices".to_string(), Value::Array(Vec::new()));
-                        obj.insert("reset".to_string(), Value::Bool(true));
                         obj.remove("options");
+                        obj.remove("reset");
                     }
                     keys.push(key.clone());
                 }

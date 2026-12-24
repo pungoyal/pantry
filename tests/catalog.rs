@@ -406,29 +406,22 @@ fn pick_with_size_only_in_name_measures() {
 }
 
 #[test]
-fn reset_clears_choices_marks_reset_and_preserves_aliases() {
+fn reset_clears_choices_and_preserves_aliases() {
     let dir = tempfile::tempdir().unwrap();
     let catalog = make_catalog(dir.path());
     let saved_keys: Vec<String> = catalog.saved().into_iter().map(|(k, _)| k).collect();
     assert_eq!(saved_keys, vec!["bread", "egg"]);
     assert_eq!(catalog.reset("Anda").as_deref(), Some("egg"));
     assert!(catalog.choices("egg").is_empty());
-    assert!(catalog.is_reset("egg"));
-    assert!(catalog.is_reset("anda"));
     assert_eq!(catalog.lookup("anda").as_deref(), Some("egg"));
     assert_eq!(catalog.reset("egg"), None);
     assert_eq!(catalog.reset("unknown"), None);
 
-    // Learning a new pick clears the reset flag.
     catalog.learn("egg", &one(eggs()), None);
-    assert!(!catalog.is_reset("egg"));
     assert_eq!(catalog.choices("egg")[0].sizes, vec![eggs()]);
 
-    // Reset all clears every saved item and marks each reset.
     assert_eq!(catalog.reset_all(), vec!["bread", "egg"]);
     assert!(catalog.saved().is_empty());
-    assert!(catalog.is_reset("bread"));
-    assert!(catalog.is_reset("egg"));
     assert!(catalog.reset_all().is_empty());
 }
 

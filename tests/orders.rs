@@ -265,7 +265,7 @@ impl ShopSession for MockShopSession {
         placed == Some(format!("ord-{}", s.orders).as_str())
     }
 
-    fn past_orders(&mut self, _limit: usize, _detail_limit: usize) -> Vec<(Product, i64)> {
+    fn past_orders(&mut self, _limit: usize, _pages: usize) -> Vec<(String, i64)> {
         Vec::new()
     }
 }

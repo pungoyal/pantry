@@ -84,8 +84,7 @@ struct FakeState {
     override_state: Option<String>,
     authorize_override: Option<(u16, Vec<u8>)>,
     token_status_override: Option<u16>,
-    history_override: Option<Value>,
-    order_details: HashMap<String, Value>,
+    history_pages: HashMap<u64, Value>,
     transport_error: bool,
     seen_sids: Vec<Option<String>>,
     multi_sse: bool,
@@ -136,8 +135,7 @@ impl FakeState {
             override_state: None,
             authorize_override: None,
             token_status_override: None,
-            history_override: None,
-            order_details: HashMap::new(),
+            history_pages: HashMap::new(),
             transport_error: false,
             seen_sids: Vec::new(),
             multi_sse: false,
@@ -416,8 +414,13 @@ impl FakeZepto {
                 Ok(bill)
             }
             "list_order_history" => {
-                if let Some(custom) = &st.history_override {
-                    return Ok(custom.clone());
+                if !st.history_pages.is_empty() {
+                    let page = args.get("pageNumber").and_then(Value::as_u64).unwrap_or(1);
+                    return Ok(st
+                        .history_pages
+                        .get(&page)
+                        .cloned()
+                        .unwrap_or_else(|| json!({"orders": []})));
                 }
                 if st.history_down > 0 {
                     st.history_down -= 1;
@@ -439,10 +442,6 @@ impl FakeZepto {
                     .map(|o| json!({"id": o, "formattedStatus": "PLACED", "grandTotalAmount": 1}))
                     .collect();
                 Ok(json!({"orders": orders}))
-            }
-            "get_order_details" => {
-                let oid = args["orderId"].as_str().unwrap();
-                st.order_details.get(oid).cloned().ok_or(())
             }
             _ => Err(()),
         }
@@ -1074,104 +1073,61 @@ fn reachable_needs_no_login() {
 }
 
 #[test]
-fn past_orders_ranks_variants_by_order_count_then_recency() {
+fn past_orders_ranks_products_by_order_count_then_recency() {
     let dir = tempfile::tempdir().unwrap();
     let fake = FakeZepto::new();
     let login_file = setup_login(dir.path(), &fake);
 
-    fake.state.lock().unwrap().history_override = Some(json!({
-        "orders": [
-            {
-                "id": "o4",
-                "formattedStatus": "CANCELLED",
-                "items": [{"productVariantId": "pv-cancel", "name": "Cancelled Milk", "packSize": "500 ml"}]
-            },
-            {
-                "id": "o3",
-                "formattedStatus": "DELIVERED",
-                "items": [
-                    {"productVariantId": "pv-recent", "name": "Mother Dairy Milk", "packSize": "500 ml", "price": 3200},
-                    {"productVariantId": "pv-usual", "name": "Amul Taaza Milk", "packSize": "1 pack (500 ml)", "price": 3000}
+    {
+        let mut st = fake.state.lock().unwrap();
+        st.history_pages.insert(
+            1,
+            json!({
+                "orders": [
+                    {
+                        "id": "o4",
+                        "formattedStatus": "CANCELLED",
+                        "productsNamesAndCounts": [{"name": "Cancelled Milk", "count": 1}]
+                    },
+                    {
+                        "id": "o3",
+                        "formattedStatus": "DELIVERED",
+                        "productsNamesAndCounts": [
+                            {"name": "Mother Dairy Milk", "count": 1},
+                            {"name": "Amul Taaza Milk", "count": 2}
+                        ]
+                    }
                 ]
-            },
-            {
-                "id": "o2",
-                "formattedStatus": "DELIVERED",
-                "items": [
-                    {"productVariantId": "pv-usual", "name": "Amul Taaza Milk", "packSize": "500 ml"},
-                    {"productVariantId": "pv-usual", "name": "Amul Taaza Milk", "packSize": "500 ml"},
-                    {"productVariantId": "pv-old", "name": "Old Milk", "packSize": "500 ml"}
+            }),
+        );
+        st.history_pages.insert(
+            2,
+            json!({
+                "orders": [
+                    {
+                        "id": "o2",
+                        "formattedStatus": "DELIVERED",
+                        "productsNamesAndCounts": [
+                            {"name": "Amul Taaza Milk", "count": 1},
+                            {"name": "Amul Taaza Milk", "count": 1},
+                            {"name": "Old Milk", "count": 1}
+                        ]
+                    }
                 ]
-            }
-        ]
-    }));
+            }),
+        );
+    }
 
     let mut z = open_session(&login_file, &fake).unwrap();
-    let past = z.past_orders(20, 10);
-    let summary: Vec<(&str, &str, &str, i64)> = past
-        .iter()
-        .map(|(p, c)| (p.variant(), p.name.as_str(), p.size.as_str(), *c))
-        .collect();
+    let past = z.past_orders(20, 3);
     assert_eq!(
-        summary,
+        past,
         vec![
-            ("pv-usual", "Amul Taaza Milk", "500 ml", 2),
-            ("pv-recent", "Mother Dairy Milk", "500 ml", 1),
-            ("pv-old", "Old Milk", "500 ml", 1),
+            ("Amul Taaza Milk".to_string(), 2),
+            ("Mother Dairy Milk".to_string(), 1),
+            ("Old Milk".to_string(), 1),
         ]
     );
-}
-
-#[test]
-fn past_orders_falls_back_to_get_order_details_and_stops_on_refusal() {
-    let dir = tempfile::tempdir().unwrap();
-    let fake = FakeZepto::new();
-    let login_file = setup_login(dir.path(), &fake);
-
-    {
-        let mut st = fake.state.lock().unwrap();
-        st.history_override = Some(json!({
-            "orders": [
-                {"id": "o1", "formattedStatus": "DELIVERED"},
-                {"id": "o2", "formattedStatus": "DELIVERED"}
-            ]
-        }));
-        st.order_details.insert(
-            "o1".to_string(),
-            json!({"items": [{"productVariantId": "pv-1", "productName": "Brown Bread", "formattedPacksize": "400 g"}]}),
-        );
-        st.order_details.insert(
-            "o2".to_string(),
-            json!({"order": {"products": [{"productVariantId": "pv-1", "name": "Brown Bread", "packSize": "400 g"}]}}),
-        );
-    }
-
-    let mut z = open_session(&login_file, &fake).unwrap();
-    let past = z.past_orders(20, 10);
-    let summary: Vec<(&str, &str, i64)> = past
-        .iter()
-        .map(|(p, c)| (p.variant(), p.size.as_str(), *c))
-        .collect();
-    assert_eq!(summary, vec![("pv-1", "400 g", 2)]);
-
-    // If get_order_details is refused, stop calling it after the first refusal and return [].
-    {
-        let mut st = fake.state.lock().unwrap();
-        st.calls.clear();
-        st.refusals
-            .insert("get_order_details".to_string(), "unknown tool".to_string());
-    }
-    let mut z = open_session(&login_file, &fake).unwrap();
-    assert!(z.past_orders(20, 10).is_empty());
-    let detail_calls = fake
-        .state
-        .lock()
-        .unwrap()
-        .calls
-        .iter()
-        .filter(|(n, _)| n == "get_order_details")
-        .count();
-    assert_eq!(detail_calls, 1);
 }
 
 #[test]
@@ -1182,7 +1138,7 @@ fn past_orders_fails_safe_on_transport_error() {
 
     let mut z = open_session(&login_file, &fake).unwrap();
     fake.state.lock().unwrap().transport_error = true;
-    assert!(z.past_orders(20, 10).is_empty());
+    assert!(z.past_orders(20, 3).is_empty());
 }
 
 #[test]
@@ -1441,8 +1397,6 @@ fn review_deliver_to_search_and_past_orders_edge_cases() {
 
     let mode = Arc::new(Mutex::new("preview_false".to_string()));
     let mode_clone = mode.clone();
-    let detail_calls = Arc::new(Mutex::new(0usize));
-    let detail_calls_clone = detail_calls.clone();
 
     let http = Arc::new(ScriptedHttp {
         handler: Box::new(move |req| {
@@ -1521,40 +1475,38 @@ fn review_deliver_to_search_and_past_orders_edge_cases() {
                     "id": msg["id"],
                     "error": {"code": -1, "message": "wallet disabled"}
                 }),
-                "list_order_history" => json!({
-                    "jsonrpc": "2.0",
-                    "id": msg["id"],
-                    "result": {
-                        "structuredContent": {
-                            "orders": [
-                                {"id": "o-fail", "status": "FAILED", "items": [{"productVariantId": "pv-x", "name": "X"}]},
-                                {"orderId": "o-1", "formattedStatus": "DELIVERED"},
-                                {"orderId": "o-2", "formattedStatus": "DELIVERED"}
-                            ]
-                        }
-                    }
-                }),
-                "get_order_details" => {
-                    *detail_calls_clone.lock().unwrap() += 1;
-                    json!({
-                        "jsonrpc": "2.0",
-                        "id": msg["id"],
-                        "result": {
-                            "structuredContent": {
-                                "lineItems": [{
-                                    "productVariant": {
-                                        "id": "pv-nested",
-                                        "name": "Nested Item",
-                                        "formattedPacksize": "1 pack (250 g)",
-                                        "sellingPrice": 4500,
-                                        "mrp": 5000,
-                                        "imageUrl": "https://cdn.example/f-auto/img.jpg",
-                                        "productId": "prod-9"
-                                    }
-                                }]
+                "list_order_history" => {
+                    let page = msg["params"]["arguments"]["pageNumber"]
+                        .as_u64()
+                        .unwrap_or(1);
+                    if page == 1 {
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": msg["id"],
+                            "result": {
+                                "structuredContent": {
+                                    "orders": [
+                                        {"id": "o-fail", "status": "FAILED", "productsNamesAndCounts": [{"name": "Failed Item"}]},
+                                        {"orderId": "o-1", "formattedStatus": "DELIVERED", "lineItems": [{"product_name": "Brown Bread"}]},
+                                        {"orderId": "o-2", "formattedStatus": "DELIVERED", "items": [{"productName": "Brown Bread"}]}
+                                    ]
+                                }
                             }
-                        }
-                    })
+                        })
+                    } else {
+                        // Duplicate order IDs on page 2 stop pagination without double-counting.
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": msg["id"],
+                            "result": {
+                                "structuredContent": {
+                                    "orders": [
+                                        {"orderId": "o-1", "formattedStatus": "DELIVERED", "lineItems": [{"product_name": "Brown Bread"}]}
+                                    ]
+                                }
+                            }
+                        })
+                    }
                 }
                 _ => {
                     json!({"jsonrpc": "2.0", "id": msg["id"], "result": {"structuredContent": {}}})
@@ -1612,16 +1564,7 @@ fn review_deliver_to_search_and_past_orders_edge_cases() {
         ]
     );
 
-    // past_orders skips FAILED, respects detail_limit=1, parses nested productVariant
-    let past = z.past_orders(20, 1);
-    assert_eq!(*detail_calls.lock().unwrap(), 1);
-    assert_eq!(past.len(), 1);
-    let (p, count) = &past[0];
-    assert_eq!(*count, 1);
-    assert_eq!(p.variant(), "pv-nested");
-    assert_eq!(p.size, "250 g");
-    assert_eq!(p.price, "₹45");
-    assert_eq!(p.mrp, "₹50");
-    assert_eq!(p.image, "https://cdn.example/f-jpg/img.jpg");
-    assert_eq!(p.family, "prod-9");
+    // past_orders skips FAILED, parses product_name/productName, and deduplicates across pages.
+    let past = z.past_orders(20, 3);
+    assert_eq!(past, vec![("Brown Bread".to_string(), 2)]);
 }

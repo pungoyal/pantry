@@ -15,7 +15,7 @@ pub const MODEL: &str = "gemini-helium";
 pub const DECISION_MODEL: &str = "gemini-decision-2";
 pub const GROUP_THRESHOLD: f64 = 0.20;
 pub const ADDRESS_CONFIDENCE: f64 = 0.90;
-pub const PAST_MATCH_THRESHOLD: f64 = 0.70;
+pub const PAST_MATCH_THRESHOLD: f64 = 0.55;
 pub const DECISION_TIMEOUT_SECS: f64 = 5.0;
 pub const READER_TIMEOUT_SECS: u64 = 20;
 pub const READER_ATTEMPTS: usize = 3;
@@ -74,7 +74,7 @@ Examples:
 "2 litre cow milk, aadha kilo paneer" -> add cow milk 1 amount 2 l, paneer 1 amount 0.5 kg
 "2 milk, bananas abhi" -> add milk 2, banana 1; now
 "abhi doodh khatam ho gaya, add kar do" -> add milk 1
-"office pe bhej do 1 kg atta" -> add atta 1; address "office"
+"office pe bhej do 1 kg atta" -> add atta 1 amount 1 kg; address "office"
 "nahi, bread mat bhejo" -> change bread 0
 "basket mein kya hai" -> show_basket
 "sab cancel karo" -> clear_basket
@@ -428,9 +428,16 @@ pub trait IntentReader: Send + Sync {
 
 pub trait IntentDecider: Send + Sync {
     fn is_for_bot(&self, text: &str, vocabulary: &[String], basket: &[String]) -> bool;
-    fn rank_picks(&self, asked: &str, qty: &Qty, choices: &[Choice], limit: usize) -> Vec<Choice>;
+    fn rank_picks(
+        &self,
+        asked: &str,
+        qty: &Qty,
+        choices: &[Choice],
+        limit: usize,
+        page_size: Option<usize>,
+    ) -> Vec<Choice>;
     fn match_address(&self, spoken: &str, labels: &[String]) -> Option<usize>;
-    fn match_past(&self, asked: &str, candidates: &[(Choice, i64)]) -> Vec<usize>;
+    fn match_past(&self, asked: &str, candidates: &[(String, i64)]) -> Vec<usize>;
 }
 
 fn extract_candidate_text(candidate: &Value) -> String {
@@ -694,10 +701,18 @@ impl IntentDecider for GeminiDecider {
         }
     }
 
-    /// Ranks candidate shop products for a first-time pick; falls back to the shop's order on error.
-    fn rank_picks(&self, asked: &str, qty: &Qty, choices: &[Choice], limit: usize) -> Vec<Choice> {
-        if choices.len() <= limit {
-            return choices.to_vec();
+    /// Ranks candidate shop products for picking; falls back to the shop's order on error.
+    fn rank_picks(
+        &self,
+        asked: &str,
+        qty: &Qty,
+        choices: &[Choice],
+        limit: usize,
+        page_size: Option<usize>,
+    ) -> Vec<Choice> {
+        let keep = limit.min(choices.len());
+        if choices.len() <= page_size.unwrap_or(limit) {
+            return choices[..keep].to_vec();
         }
         let started = Instant::now();
         let mut questions = Map::new();
@@ -731,11 +746,15 @@ impl IntentDecider for GeminiDecider {
                 }),
             );
         }
-        let input = format!("Grocery item asked for: {asked} ({})", shown(qty));
+        let input = if qty.is_zero() {
+            format!("Grocery item asked for: {asked}")
+        } else {
+            format!("Grocery item asked for: {asked} ({})", shown(qty))
+        };
         match self.decide(&input, Value::Object(questions)) {
             Ok(answers) => {
                 if answers.is_empty() {
-                    return choices[..limit].to_vec();
+                    return choices[..keep].to_vec();
                 }
                 let scores: HashMap<usize, f64> = (0..choices.len())
                     .filter_map(|i| {
@@ -761,19 +780,19 @@ impl IntentDecider for GeminiDecider {
                     model = DECISION_MODEL,
                     seconds = round_decimals(started.elapsed().as_secs_f64(), 2),
                     candidates = choices.len(),
-                    kept = limit,
+                    kept = keep,
                     top_score,
                     "picks ranked",
                 );
                 ranked
                     .into_iter()
-                    .take(limit)
+                    .take(keep)
                     .map(|i| choices[i].clone())
                     .collect()
             }
             Err(e) => {
                 tracing::warn!(error = e.kind(), "pick ranking failed");
-                choices[..limit].to_vec()
+                choices[..keep].to_vec()
             }
         }
     }
@@ -842,32 +861,25 @@ impl IntentDecider for GeminiDecider {
         }
     }
 
-    /// Indices of previously ordered products that genuinely match `asked`, preserving frequency order.
+    /// Indices of previously ordered product names that genuinely match `asked`, preserving frequency order.
     /// Fails safe to empty on error so the user is shown options instead of guessing.
-    fn match_past(&self, asked: &str, candidates: &[(Choice, i64)]) -> Vec<usize> {
+    fn match_past(&self, asked: &str, candidates: &[(String, i64)]) -> Vec<usize> {
         if candidates.is_empty() {
             return Vec::new();
         }
         let started = Instant::now();
         let mut questions = Map::new();
-        for (i, (c, _)) in candidates.iter().enumerate() {
-            let size = c
-                .sizes
-                .first()
-                .map(|p| p.size.as_str())
-                .filter(|s| !s.is_empty())
-                .unwrap_or("1 pack");
+        for (i, (name, _)) in candidates.iter().enumerate() {
             questions.insert(
                 format!("p{i}"),
                 json!({
                     "type": "noul",
                     "instructions": format!(
-                        "Is this previously ordered product a genuine match for the grocery item the user asked for?\nProduct: {} ({})",
-                        c.name, size
+                        "Is this previously ordered product a genuine match for the grocery item the user asked for?\nProduct: {name}"
                     ),
                     "criteria": {
-                        "true_description": "The product is genuinely the requested grocery item (right category and kind, e.g. fresh milk for 'milk', white/brown eggs for 'egg', whole wheat atta for 'atta').",
-                        "false_description": "A different product, flavoured drink, snack, dessert, condiment, loosely related item (e.g. condensed milk or milkshake for 'milk', eggless cake or egg noodles for 'egg'), or a different brand, variety, or qualifier than specified (e.g. white bread for 'brown bread', toned milk for 'cow milk', or a different brand when one is named).",
+                        "true_description": "Genuinely the requested grocery item; for a generic request ('bread', 'milk', 'egg'), any everyday variety (brown/multigrain bread, toned/cow milk, white/brown eggs) matches.",
+                        "false_description": "Unrelated category, snack/drink/dessert (milkshake for 'milk', eggless cake for 'egg'), or wrong brand/variety/qualifier when one was specified (white bread for 'brown bread').",
                     },
                 }),
             );
@@ -875,6 +887,15 @@ impl IntentDecider for GeminiDecider {
         let input = format!("Grocery item asked for: {asked}");
         match self.decide(&input, Value::Object(questions)) {
             Ok(answers) => {
+                let probs: Vec<f64> = (0..candidates.len())
+                    .filter_map(|i| {
+                        answers
+                            .get(&format!("p{i}"))
+                            .and_then(|a| a.get("noul"))
+                            .and_then(Value::as_f64)
+                            .filter(|v| v.is_finite())
+                    })
+                    .collect();
                 let matched: Vec<usize> = (0..candidates.len())
                     .filter(|i| {
                         answers
@@ -884,11 +905,16 @@ impl IntentDecider for GeminiDecider {
                             .is_some_and(|n| n >= PAST_MATCH_THRESHOLD)
                     })
                     .collect();
+                let top_prob = probs
+                    .into_iter()
+                    .reduce(f64::max)
+                    .map(|p| round_decimals(p, 3));
                 tracing::info!(
                     model = DECISION_MODEL,
                     seconds = round_decimals(started.elapsed().as_secs_f64(), 2),
                     candidates = candidates.len(),
                     matched = matched.len(),
+                    top_prob,
                     "past orders matched",
                 );
                 matched

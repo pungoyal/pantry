@@ -1,0 +1,4 @@
+# actionlint doesn't list ubuntu-26.04-arm as a GitHub-hosted runner yet.
+self-hosted-runner:
+  labels:
+    - ubuntu-26.04-arm

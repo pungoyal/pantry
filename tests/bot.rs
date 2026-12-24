@@ -159,6 +159,10 @@ impl FakeTelegram {
         self.state.lock().unwrap().deleted.clone()
     }
 
+    fn edited(&self) -> Vec<(i64, i64, String)> {
+        self.state.lock().unwrap().edited.clone()
+    }
+
     fn set_fail_send(&self, fail: bool) {
         self.state.lock().unwrap().fail_send = fail;
     }
@@ -372,7 +376,7 @@ enum FailKind {
 }
 
 type SearchFn = Box<dyn Fn(&str, usize) -> Vec<Product> + Send>;
-type PastOrdersFn = Box<dyn Fn(usize, usize) -> Vec<(Product, i64)> + Send>;
+type PastOrdersFn = Box<dyn Fn(usize, usize) -> Vec<(String, i64)> + Send>;
 type PriceFn = Box<dyn Fn(&Product) -> String + Send>;
 type DeliverHook = Arc<dyn Fn(&Path, &str) -> Result<Address, ShopError> + Send + Sync>;
 
@@ -572,10 +576,10 @@ impl ShopSession for FakeShopSession {
         placed == Some(st.orders.to_string().as_str())
     }
 
-    fn past_orders(&mut self, limit: usize, detail_limit: usize) -> Vec<(Product, i64)> {
+    fn past_orders(&mut self, limit: usize, pages: usize) -> Vec<(String, i64)> {
         let st = self.state.lock().unwrap();
         if let Some(ref f) = st.past_orders_fn {
-            return f(limit, detail_limit);
+            return f(limit, pages);
         }
         Vec::new()
     }
@@ -635,9 +639,10 @@ impl IntentReader for FakeReader {
 }
 
 type IsForBotFn = Box<dyn FnMut(&str, &[String], &[String]) -> bool + Send>;
-type RankPicksFn = Box<dyn FnMut(&str, &Qty, &[Choice], usize) -> Vec<Choice> + Send>;
+type RankPicksFn =
+    Box<dyn FnMut(&str, &Qty, &[Choice], usize, Option<usize>) -> Vec<Choice> + Send>;
 type MatchAddressFn = Box<dyn FnMut(&str, &[String]) -> Option<usize> + Send>;
-type MatchPastFn = Box<dyn FnMut(&str, &[(Choice, i64)]) -> Vec<usize> + Send>;
+type MatchPastFn = Box<dyn FnMut(&str, &[(String, i64)]) -> Vec<usize> + Send>;
 
 struct FakeDecider {
     is_for_bot: Mutex<IsForBotFn>,
@@ -650,7 +655,7 @@ impl FakeDecider {
     fn new() -> Self {
         Self {
             is_for_bot: Mutex::new(Box::new(|_, _, _| true)),
-            rank_picks: Mutex::new(Box::new(|_, _, choices, limit| {
+            rank_picks: Mutex::new(Box::new(|_, _, choices, limit, _| {
                 choices.iter().take(limit).cloned().collect()
             })),
             match_address: Mutex::new(Box::new(|_, _| None)),
@@ -664,15 +669,22 @@ impl IntentDecider for FakeDecider {
         (self.is_for_bot.lock().unwrap())(text, vocabulary, basket)
     }
 
-    fn rank_picks(&self, asked: &str, qty: &Qty, choices: &[Choice], limit: usize) -> Vec<Choice> {
-        (self.rank_picks.lock().unwrap())(asked, qty, choices, limit)
+    fn rank_picks(
+        &self,
+        asked: &str,
+        qty: &Qty,
+        choices: &[Choice],
+        limit: usize,
+        page_size: Option<usize>,
+    ) -> Vec<Choice> {
+        (self.rank_picks.lock().unwrap())(asked, qty, choices, limit, page_size)
     }
 
     fn match_address(&self, spoken: &str, labels: &[String]) -> Option<usize> {
         (self.match_address.lock().unwrap())(spoken, labels)
     }
 
-    fn match_past(&self, asked: &str, candidates: &[(Choice, i64)]) -> Vec<usize> {
+    fn match_past(&self, asked: &str, candidates: &[(String, i64)]) -> Vec<usize> {
         (self.match_past.lock().unwrap())(asked, candidates)
     }
 }
@@ -1414,6 +1426,53 @@ fn a_pick_while_the_options_are_still_coming_in() {
     let pid = h.bot.with_picking(|p| p.keys().next().unwrap().clone());
     h.bot.pick(&hh, &format!("{pid}:1:1"));
     h.sent("⏳ I'll order this", NEW, "Total ₹120");
+}
+
+#[test]
+fn a_pick_while_the_same_items_cards_are_sending() {
+    let h = Harness::new();
+    let hh = h.connect_shop();
+    let hh_clone = hh.clone();
+    let bot_ptr = &h.bot as *const Bot as usize;
+    h.tg.set_send_hook(Some(Arc::new(move |_, text, buttons| {
+        if text.starts_with("Eggs 2")
+            && let Some(btns) = buttons
+        {
+            let pid = btns[0].1.split(':').next().unwrap();
+            // SAFETY: hook is cleared before `h` is dropped and runs synchronously during this test.
+            let bot = unsafe { &*(bot_ptr as *const Bot) };
+            bot.pick(&hh_clone, &format!("{pid}:0:0"));
+        }
+    })));
+    h.bot.on_message(&message("eggs", NEW));
+    let card2 = h.said("Eggs 2", NEW);
+    h.bot.wait_idle();
+    h.tg.set_send_hook(None);
+    assert!(
+        !h.tg
+            .sent()
+            .iter()
+            .any(|m| m.text.starts_with("Something went wrong"))
+    );
+    let sent = h.tg.sent();
+    let header_id = sent
+        .iter()
+        .find(|m| m.text.starts_with("Which \"eggs\""))
+        .unwrap()
+        .id;
+    let card1_id = sent
+        .iter()
+        .find(|m| m.text.starts_with("Eggs 1"))
+        .unwrap()
+        .id;
+    let unbuttoned = h.tg.unbuttoned();
+    assert!(unbuttoned.contains(&(NEW, header_id)));
+    assert!(unbuttoned.contains(&(NEW, card1_id)));
+    assert!(unbuttoned.contains(&(NEW, card2.id)));
+    assert_eq!(
+        h.tg.edited(),
+        vec![(NEW, header_id, "\"eggs\": ✔ Eggs 1".to_string())]
+    );
 }
 
 #[test]
@@ -3219,19 +3278,27 @@ fn pick_ranking_surfaces_best_matches() {
     let p_search = products.clone();
     h.shop.state.lock().unwrap().search_fn = Some(Box::new(move |_, _| p_search.clone()));
 
-    let seen = Arc::new(Mutex::new(Vec::<(String, Qty, Vec<String>, usize)>::new()));
+    let seen = Arc::new(Mutex::new(Vec::<(
+        String,
+        Qty,
+        Vec<String>,
+        usize,
+        Option<usize>,
+    )>::new()));
     let seen_clone = Arc::clone(&seen);
-    *h.decide.rank_picks.lock().unwrap() = Box::new(move |asked, qty, choices, limit| {
-        seen_clone.lock().unwrap().push((
-            asked.to_string(),
-            qty.clone(),
-            choices.iter().map(|c| c.name.clone()).collect(),
-            limit,
-        ));
-        let mut out = vec![choices.last().unwrap().clone()];
-        out.extend(choices.iter().take(limit - 1).cloned());
-        out
-    });
+    *h.decide.rank_picks.lock().unwrap() =
+        Box::new(move |asked, qty, choices, limit, page_size| {
+            seen_clone.lock().unwrap().push((
+                asked.to_string(),
+                qty.clone(),
+                choices.iter().map(|c| c.name.clone()).collect(),
+                limit,
+                page_size,
+            ));
+            let mut out = vec![choices.last().unwrap().clone()];
+            out.extend(choices.iter().take(limit - 1).cloned());
+            out
+        });
 
     h.read.set_request(Request {
         add: vec![("egg".into(), Qty::Packs(1))],
@@ -3239,12 +3306,19 @@ fn pick_ranking_surfaces_best_matches() {
     });
     h.bot.on_message(&message("egg", NEW));
     h.sent("Farm Fresh Eggs", NEW, "");
+    let nav = h.said("More options for \"egg\":", NEW);
     h.bot.wait_idle();
 
     let expected_names: Vec<String> = products.iter().map(|p| p.name.clone()).collect();
     assert_eq!(
         *seen.lock().unwrap(),
-        vec![("egg".to_string(), Qty::Packs(1), expected_names, CARDS)]
+        vec![(
+            "egg".to_string(),
+            Qty::Packs(1),
+            expected_names,
+            products.len(),
+            Some(CARDS),
+        )]
     );
     let offered: Vec<String> =
         h.tg.sent()
@@ -3255,6 +3329,7 @@ fn pick_ranking_surfaces_best_matches() {
     assert_eq!(offered.len(), CARDS);
     assert!(offered.iter().any(|t| t.contains("Farm Fresh Eggs")));
     assert!(!offered.iter().any(|t| t.contains("Egg Mayo")));
+    assert!(nav.buttons.unwrap().iter().any(|(l, _)| l == "Next ➡️"));
 }
 
 #[test]
@@ -3301,9 +3376,11 @@ fn new_item_selects_usual_variant_from_past_orders() {
     };
     {
         let mut st = h.shop.state.lock().unwrap();
-        let (ah, af, md) = (amul_half.clone(), amul_full.clone(), mother.clone());
-        st.past_orders_fn = Some(Box::new(move |_, _| {
-            vec![(ah.clone(), 5), (md.clone(), 2), (af.clone(), 1)]
+        st.past_orders_fn = Some(Box::new(|_, _| {
+            vec![
+                ("Amul Taaza Milk".to_string(), 5),
+                ("Mother Dairy Milk".to_string(), 2),
+            ]
         }));
         let (ah, af, md) = (amul_half.clone(), amul_full.clone(), mother.clone());
         st.search_fn = Some(Box::new(move |_, _| {
@@ -3342,19 +3419,24 @@ fn new_item_selects_usual_variant_from_past_orders() {
 fn past_order_out_of_stock_falls_back_to_options() {
     let h = Harness::new();
     let _hh = h.connect_shop();
-    let old_eggs = Product {
-        name: "Old Eggs".to_string(),
-        size: "6 pcs".to_string(),
-        url: "https://shop.example/pn/old/pvid/pv-old".to_string(),
-        price: "₹60".to_string(),
-        image: String::new(),
-        mrp: String::new(),
-        family: String::new(),
-    };
     {
         let mut st = h.shop.state.lock().unwrap();
-        st.gone.insert("Old Eggs".to_string());
-        st.past_orders_fn = Some(Box::new(move |_, _| vec![(old_eggs.clone(), 4)]));
+        st.past_orders_fn = Some(Box::new(|_, _| vec![("Old Eggs".to_string(), 4)]));
+        st.search_fn = Some(Box::new(|query, _| {
+            if query == "Old Eggs" {
+                Vec::new()
+            } else {
+                vec![Product {
+                    name: "Fresh Eggs".to_string(),
+                    size: "6 pcs".to_string(),
+                    url: "https://shop.example/eggs/1".to_string(),
+                    price: "₹60".to_string(),
+                    image: String::new(),
+                    mrp: String::new(),
+                    family: String::new(),
+                }]
+            }
+        }));
     }
     *h.decide.match_past.lock().unwrap() = Box::new(|_, _| vec![0]);
 
@@ -3374,39 +3456,22 @@ fn past_order_out_of_stock_falls_back_to_options() {
 }
 
 #[test]
-fn reset_command_buttons_and_skips_past_orders_next_time() {
+fn reset_item_shows_paginated_options_and_saves_without_ordering() {
     let h = Harness::new();
     let hh = h.connect_shop();
-    let amul_p = Product {
-        name: "Amul Taaza Milk".to_string(),
-        size: "500 ml".to_string(),
-        url: "https://shop.example/pn/amul/pvid/pv-500".to_string(),
-        price: "₹30".to_string(),
-        image: String::new(),
-        mrp: String::new(),
-        family: String::new(),
-    };
-    {
-        let mut st = h.shop.state.lock().unwrap();
-        let a1 = amul_p.clone();
-        st.past_orders_fn = Some(Box::new(move |_, _| vec![(a1.clone(), 6)]));
-        let a2 = amul_p.clone();
-        st.search_fn = Some(Box::new(move |_, _| {
-            vec![
-                a2.clone(),
-                Product {
-                    name: "Mother Dairy Milk".to_string(),
-                    size: "500 ml".to_string(),
-                    url: "https://shop.example/pn/md/pvid/pv-md".to_string(),
-                    price: "₹32".to_string(),
-                    image: String::new(),
-                    mrp: String::new(),
-                    family: String::new(),
-                },
-            ]
-        }));
-    }
-    *h.decide.match_past.lock().unwrap() = Box::new(|_, _| vec![0]);
+    let products: Vec<Product> = (1..=6)
+        .map(|i| Product {
+            name: format!("Milk Brand {i}"),
+            size: "500 ml".to_string(),
+            url: format!("https://shop.example/pn/m{i}/pvid/pv-{i}"),
+            price: "₹30".to_string(),
+            image: String::new(),
+            mrp: String::new(),
+            family: String::new(),
+        })
+        .collect();
+    let p_search = products.clone();
+    h.shop.state.lock().unwrap().search_fn = Some(Box::new(move |_, _| p_search.clone()));
 
     // /reset lists saved items with buttons.
     h.bot.on_message(&message("/reset", NEW));
@@ -3420,7 +3485,7 @@ fn reset_command_buttons_and_skips_past_orders_next_time() {
         .unwrap();
     assert!(buttons.iter().any(|(l, _)| l == "🔄 Reset all"));
 
-    // Tapping the milk reset button resets milk and removes it from any basket.
+    // Tapping the milk reset button clears milk, removes it from basket, and shows page 1 (1–4 of 6).
     hh.ledger().set_basket(&[("milk".into(), Qty::Packs(1))]);
     h.bot.on_button(&json!({
         "id": "q",
@@ -3428,26 +3493,40 @@ fn reset_command_buttons_and_skips_past_orders_next_time() {
         "data": milk_btn,
         "message": {"chat": {"id": NEW}, "message_id": list_msg.id},
     }));
-    h.sent("Reset \"milk\".", NEW, "");
+    h.sent("Choose new product for \"milk\" (1–4 of 6):", NEW, "");
+    let nav = h.said("More options for \"milk\":", NEW);
     h.bot.wait_idle();
     assert!(hh.catalog().choices("milk").is_empty());
-    assert!(hh.catalog().is_reset("milk"));
     assert!(hh.ledger().basket().is_empty());
+    let next_btn = nav
+        .buttons
+        .unwrap()
+        .into_iter()
+        .find(|(l, _)| l == "Next ➡️")
+        .map(|(_, d)| d)
+        .unwrap();
 
-    // Next time user asks for milk, past orders are skipped and options are shown.
-    h.read.set_request(Request {
-        add: vec![("milk".into(), Qty::Packs(1))],
-        ..Default::default()
-    });
-    h.bot.on_message(&message("milk", NEW));
-    h.said("Which \"milk\"", NEW);
+    // Tap Next ➡️ to view page 2 (5–6 of 6), then pick item 5 (Milk Brand 5).
+    h.bot.on_button(&json!({
+        "id": "q",
+        "from": {"id": NEW},
+        "data": next_btn,
+    }));
+    h.sent("Choose new product for \"milk\" (5–6 of 6):", NEW, "");
+    let pick_btn = h.said("Milk Brand 5", NEW).buttons.unwrap()[0].1.clone();
+    h.bot.on_button(&json!({
+        "id": "q",
+        "from": {"id": NEW},
+        "data": pick_btn,
+    }));
     h.bot.wait_idle();
-    assert!(
-        !h.tg
-            .sent()
-            .iter()
-            .any(|m| m.text.starts_with("Picked from past orders:"))
-    );
+
+    // Saved to catalog without adding to basket or ordering.
+    let saved = hh.catalog().choices("milk");
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].sizes[0].name, "Milk Brand 5");
+    assert!(hh.ledger().basket().is_empty());
+    assert_eq!(h.shop.state.lock().unwrap().orders, 0);
 }
 
 #[test]
@@ -3461,16 +3540,32 @@ fn natural_language_reset_and_order_shows_options_immediately() {
     });
     h.bot
         .on_message(&message("reset milk and order 2 milk", NEW));
-    h.sent("Reset \"milk\".", NEW, "");
     h.said("Which \"milk\" (×2)?", NEW);
     h.bot.wait_idle();
-    assert!(hh.catalog().is_reset("milk"));
+    assert!(hh.catalog().choices("milk").is_empty());
 }
 
 #[test]
-fn reset_all_command_and_missing_item() {
+fn reset_all_clears_local_preferences_and_allows_past_orders_next_time() {
     let h = Harness::new();
     let hh = h.connect_shop();
+    let amul_p = Product {
+        name: "Amul Taaza Milk".to_string(),
+        size: "500 ml".to_string(),
+        url: "https://shop.example/pn/amul/pvid/pv-500".to_string(),
+        price: "₹30".to_string(),
+        image: String::new(),
+        mrp: String::new(),
+        family: String::new(),
+    };
+    {
+        let mut st = h.shop.state.lock().unwrap();
+        st.past_orders_fn = Some(Box::new(|_, _| vec![("Amul Taaza Milk".to_string(), 6)]));
+        let a = amul_p.clone();
+        st.search_fn = Some(Box::new(move |_, _| vec![a.clone()]));
+    }
+    *h.decide.match_past.lock().unwrap() = Box::new(|_, _| vec![0]);
+
     h.bot.on_message(&message("/reset cheese", NEW));
     h.sent("No saved product for \"cheese\".", NEW, "");
     h.bot.on_message(&message("/reset", NEW));
@@ -3489,42 +3584,61 @@ fn reset_all_command_and_missing_item() {
         "data": reset_all_btn,
         "message": {"chat": {"id": NEW}, "message_id": list_msg.id},
     }));
-    h.sent("Reset all saved products.", NEW, "");
+    h.sent("Cleared all saved preferences.", NEW, "");
     h.bot.wait_idle();
     assert!(hh.catalog().saved().is_empty());
     h.bot.on_message(&message("/reset", NEW));
     h.sent("No saved products to reset.", NEW, "");
     h.bot.wait_idle();
+
+    // Next time user speaks milk, past orders ARE checked and auto-selected.
+    h.read.set_request(Request {
+        add: vec![("milk".into(), Qty::Packs(1))],
+        ..Default::default()
+    });
+    h.bot.on_message(&message("milk", NEW));
+    h.sent(
+        "Picked from past orders:",
+        NEW,
+        "milk → Amul Taaza Milk (500 ml)",
+    );
+    h.bot.wait_idle();
 }
 
 #[test]
-fn past_order_not_in_search_results_checks_stock_and_selects() {
+fn past_order_not_in_initial_search_searches_by_past_name() {
     let h = Harness::new();
     let hh = h.connect_shop();
     let usual = Product {
         name: "Akshayakalpa Organic Milk".to_string(),
         size: "500 ml".to_string(),
         url: "https://shop.example/pn/ak/pvid/pv-ak".to_string(),
-        price: "₹45".to_string(),
+        price: "₹48".to_string(),
         image: String::new(),
         mrp: String::new(),
         family: String::new(),
     };
     {
         let mut st = h.shop.state.lock().unwrap();
-        st.past_orders_fn = Some(Box::new(move |_, _| vec![(usual.clone(), 8)]));
-        st.search_fn = Some(Box::new(|_, _| {
-            vec![Product {
-                name: "Other Milk".to_string(),
-                size: "500 ml".to_string(),
-                url: "https://shop.example/pn/o/pvid/pv-o".to_string(),
-                price: "₹30".to_string(),
-                image: String::new(),
-                mrp: String::new(),
-                family: String::new(),
-            }]
+        st.past_orders_fn = Some(Box::new(|_, _| {
+            vec![("Akshayakalpa Organic Milk".to_string(), 8)]
         }));
-        st.price_fn = Some(Box::new(|_| "₹48".to_string()));
+        let u = usual.clone();
+        st.search_fn = Some(Box::new(move |query, _| {
+            if query == "Akshayakalpa Organic Milk" {
+                vec![u.clone()]
+            } else {
+                vec![Product {
+                    name: "Other Milk".to_string(),
+                    size: "500 ml".to_string(),
+                    url: "https://shop.example/pn/o/pvid/pv-o".to_string(),
+                    price: "₹30".to_string(),
+                    image: String::new(),
+                    mrp: String::new(),
+                    family: String::new(),
+                }]
+            }
+        }));
     }
     *h.decide.match_past.lock().unwrap() = Box::new(|_, _| vec![0]);
 
@@ -3574,7 +3688,7 @@ fn duplicate_reset_names_and_open_picking_and_long_key_hint() {
         ..Default::default()
     });
     h.bot.on_message(&message("reset milk and doodh", NEW));
-    h.sent("Reset \"milk\".", NEW, "");
+    h.sent("Choose new product for \"milk\":", NEW, "");
     h.bot.wait_idle();
     assert!(
         !h.tg

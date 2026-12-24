@@ -585,6 +585,7 @@ fn rank_picks_reorders_candidates_and_falls_back_safely() {
         &Qty::Packs(1),
         &choices,
         3,
+        None,
     );
     // Stable tie-break: c2 before c4 when both score 2.9.
     let names: Vec<&str> = ranked.iter().map(|c| c.name.as_str()).collect();
@@ -601,21 +602,57 @@ fn rank_picks_reorders_candidates_and_falls_back_safely() {
             "egg",
             &Qty::Packs(1),
             &choices[..3],
-            4
+            4,
+            None,
         ),
         choices[..3].to_vec()
     );
     assert!(idle.requests().is_empty());
 
+    // Save-only reset picks (qty=0) omit "(×0)" from the input.
+    let reset_http = MockHttp::new(|_| {
+        ok_json(json!({
+            "answers": {
+                "c0": { "type": "score", "score": 0.1 },
+                "c2": { "type": "score", "score": 2.9 },
+                "c3": { "type": "score", "score": 2.7 },
+                "c4": { "type": "score", "score": 2.9 },
+            }
+        }))
+    });
+    GeminiDecider::with_http("key", reset_http.clone()).rank_picks(
+        "egg",
+        &Qty::Packs(0),
+        &choices,
+        choices.len(),
+        Some(4),
+    );
+    assert_eq!(
+        req_body_json(&reset_http.requests()[0])["input"],
+        "Grocery item asked for: egg"
+    );
+
     // Fails safe to Zepto's original order on empty answers or error.
     let null_http = MockHttp::new(|_| ok_json(json!({ "answers": null })));
     assert_eq!(
-        GeminiDecider::with_http("key", null_http).rank_picks("egg", &Qty::Packs(1), &choices, 3),
+        GeminiDecider::with_http("key", null_http).rank_picks(
+            "egg",
+            &Qty::Packs(1),
+            &choices,
+            3,
+            None,
+        ),
         choices[..3].to_vec()
     );
     let err_http = MockHttp::new(|_| Err(HttpError::transport("ConnectionFailed", "down")));
     assert_eq!(
-        GeminiDecider::with_http("key", err_http).rank_picks("egg", &Qty::Packs(1), &choices, 3),
+        GeminiDecider::with_http("key", err_http).rank_picks(
+            "egg",
+            &Qty::Packs(1),
+            &choices,
+            3,
+            None,
+        ),
         choices[..3].to_vec()
     );
 }
@@ -695,34 +732,16 @@ fn match_address_requires_high_confidence_and_fails_safe() {
 #[test]
 fn match_past_filters_by_threshold_and_preserves_frequency_order() {
     let candidates = vec![
-        (
-            Choice::new(
-                "Amul Taaza Milk",
-                vec![Product::new("Amul Taaza Milk", "500 ml", "/p/1")],
-            ),
-            8,
-        ),
-        (
-            Choice::new(
-                "Nestle Milkmaid",
-                vec![Product::new("Nestle Milkmaid", "380 g", "/p/2")],
-            ),
-            3,
-        ),
-        (
-            Choice::new(
-                "Mother Dairy Milk",
-                vec![Product::new("Mother Dairy Milk", "500 ml", "/p/3")],
-            ),
-            2,
-        ),
+        ("Amul Taaza Milk".to_string(), 8),
+        ("Nestle Milkmaid".to_string(), 3),
+        ("Mother Dairy Milk".to_string(), 2),
     ];
     let http = MockHttp::new(|_| {
         ok_json(json!({
             "answers": {
                 "p0": { "type": "noul", "noul": 0.95 },
                 "p1": { "type": "noul", "noul": 0.15 },
-                "p2": { "type": "noul", "noul": 0.70 },
+                "p2": { "type": "noul", "noul": 0.55 },
             }
         }))
     });
@@ -764,6 +783,12 @@ fn google_genai_wire_contract() {
             })),
             ok_json(json!({
                 "answers": { "address": { "type": "choice", "choice": "a1", "confidence": 0.96, "probabilities": {} } }
+            })),
+            ok_json(json!({
+                "answers": {
+                    "p0": { "type": "noul", "noul": 0.95, "confidence": 0.95 },
+                    "p1": { "type": "noul", "noul": 0.15, "confidence": 0.95 },
+                }
             })),
             status_json(503, json!({ "error": { "code": 503, "message": "unavailable" } })),
         ]
@@ -840,7 +865,7 @@ fn google_genai_wire_contract() {
         Choice::new("Cake", vec![Product::new("Cake", "200 g", "/1")]),
         Choice::new("Eggs", vec![Product::new("Eggs", "6 pcs", "/2")]),
     ];
-    let ranked = decider.rank_picks("egg", &Qty::Packs(1), &picks, 1);
+    let ranked = decider.rank_picks("egg", &Qty::Packs(1), &picks, 1, None);
     assert_eq!(
         ranked.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
         vec!["Eggs"]
@@ -848,6 +873,13 @@ fn google_genai_wire_contract() {
     assert_eq!(
         decider.match_address("office", &["Home".to_string(), "Work".to_string()]),
         Some(1)
+    );
+    assert_eq!(
+        decider.match_past(
+            "milk",
+            &[("Amul Milk".to_string(), 5), ("Milkshake".to_string(), 2)],
+        ),
+        vec![0]
     );
     // 503 fails open in 1 attempt, no retries.
     assert!(decider.is_for_bot("milk", &["milk".to_string()], &[]));
@@ -857,7 +889,7 @@ fn google_genai_wire_contract() {
         .into_iter()
         .filter(|r| r.method == HttpMethod::Post && r.url.ends_with("/v1beta/decisions"))
         .count();
-    assert_eq!(decision_hits, 4);
+    assert_eq!(decision_hits, 5);
 }
 
 // --- Additional parity & wire-contract tests ---
