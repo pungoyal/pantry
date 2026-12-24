@@ -10,7 +10,7 @@ whisper = ["dep:whisper-rs"]
 
 [dependencies]
 base64 = "0.23"
-chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 fs4 = "1"
 hex = "0.4"
 indexmap = { version = "2", features = ["serde"] }
@@ -27,7 +27,6 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "registry"] }
 unicode-general-category = "1"
 unicode-normalization = "0.1"
-ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip", "json"] }
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
 url = "2"
-uuid = { version = "1", features = ["v4"] }
 whisper-rs = { version = "0.16", optional = true }

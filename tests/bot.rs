@@ -1861,7 +1861,7 @@ fn one_accounts_failed_check_does_not_skip_the_others() {
         }
     }));
 
-    h.bot.health(ADMIN);
+    h.bot.health();
     let mut got = checked.lock().unwrap().clone();
     got.sort();
     let mut expected = vec![hh.id.clone(), other.id.clone()];

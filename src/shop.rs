@@ -19,7 +19,7 @@ use url::{Url, form_urlencoded};
 
 use crate::catalog::Product;
 use crate::fmt::{fmt_g, rupees_from_paise};
-use crate::http::{HttpClient, HttpMethod, HttpRequest, HttpResponse, UreqHttpClient};
+use crate::http::{HttpClient, HttpMethod, HttpRequest, HttpResponse};
 use crate::store;
 
 pub const SITE: &str = "https://www.zepto.com";
@@ -613,10 +613,6 @@ impl ZeptoLoginFactory {
     pub fn new(http: Arc<dyn HttpClient>) -> Self {
         Self { http }
     }
-
-    pub fn default_client() -> Self {
-        Self::new(Arc::new(UreqHttpClient::new()))
-    }
 }
 
 impl LoginFactory for ZeptoLoginFactory {
@@ -646,13 +642,6 @@ pub struct ZeptoSession {
 }
 
 impl ZeptoSession {
-    pub fn open(
-        login_file: impl Into<PathBuf>,
-        http: Arc<dyn HttpClient>,
-    ) -> Result<Self, ShopError> {
-        Self::open_with_confirm_delay(login_file, http, CONFIRM_DELAY)
-    }
-
     pub fn open_with_confirm_delay(
         login_file: impl Into<PathBuf>,
         http: Arc<dyn HttpClient>,
@@ -817,13 +806,7 @@ impl ZeptoSession {
             }));
         }
 
-        if let Some(sid) = resp
-            .headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("mcp-session-id"))
-            .map(|(_, v)| v.as_str())
-            .filter(|v| !v.is_empty())
-        {
+        if let Some(sid) = resp.header("mcp-session-id").filter(|v| !v.is_empty()) {
             self.sid = Some(sid.to_string());
         }
 
@@ -1403,10 +1386,6 @@ impl ZeptoFactory {
             http,
             confirm_delay,
         }
-    }
-
-    pub fn default_client() -> Self {
-        Self::new(Arc::new(UreqHttpClient::new()))
     }
 }
 

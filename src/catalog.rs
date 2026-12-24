@@ -171,6 +171,17 @@ impl Product {
         let trimmed = self.url.trim_end_matches('/');
         trimmed.rsplit('/').next().unwrap_or(trimmed)
     }
+
+    /// Product name with embedded pack quantities stripped, falling back to the full name.
+    pub fn base_name(&self) -> String {
+        let stripped = strip_quantity(&self.name);
+        let trimmed = stripped.trim();
+        if trimmed.is_empty() {
+            self.name.clone()
+        } else {
+            trimmed.to_string()
+        }
+    }
 }
 
 /// Before 24 Oct, cards with a brand line were saved as `name=brand, size=full name`.
@@ -669,14 +680,7 @@ pub fn grouped(found: &[Product], limit: usize) -> Vec<Choice> {
         if let Some(same) = choices.iter_mut().find(|c| same_product(&c.sizes[0], p)) {
             same.sizes.push(p.clone());
         } else if choices.len() < limit {
-            let stripped = strip_quantity(&p.name);
-            let trimmed = stripped.trim();
-            let name = if trimmed.is_empty() {
-                p.name.clone()
-            } else {
-                trimmed.to_string()
-            };
-            choices.push(Choice::new(name, vec![p.clone()]));
+            choices.push(Choice::new(p.base_name(), vec![p.clone()]));
         }
     }
     for c in &mut choices {

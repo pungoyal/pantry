@@ -1,4 +1,6 @@
-//! Formatting and numeric helpers matching Python's behavior (`:g`, paise, UTF-16, median).
+//! Formatting and numeric helpers (`:g`, paise, median, naive ISO datetimes).
+
+use chrono::NaiveDateTime;
 
 /// Formats a float like Python's `{value:g}` (default 6 significant digits, trimming trailing zeros).
 pub fn fmt_g(value: f64) -> String {
@@ -63,9 +65,11 @@ pub fn rupees_from_paise(paise: i64) -> String {
     }
 }
 
-/// Counts UTF-16 code units (as Telegram Bot API message entities require).
-pub fn utf16_len(text: &str) -> usize {
-    text.encode_utf16().count()
+/// Parses a naive ISO-8601 datetime (`T` or space separator, optional fractional seconds).
+pub fn parse_naive_datetime(s: &str) -> Option<NaiveDateTime> {
+    NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f")
+        .or_else(|_| NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f"))
+        .ok()
 }
 
 /// Median of a non-empty slice, matching Python's `statistics.median`.
@@ -126,9 +130,11 @@ mod tests {
     }
 
     #[test]
-    fn utf16_counts_surrogate_pairs() {
-        assert_eq!(utf16_len("Eggs 🥚"), 7); // 5 ASCII + 2 UTF-16 units for egg emoji
-        assert_eq!(utf16_len("₹104"), 4);
+    fn parses_naive_datetimes() {
+        let dt = parse_naive_datetime("2026-10-05T09:15:30").unwrap();
+        assert_eq!(parse_naive_datetime("2026-10-05 09:15:30"), Some(dt));
+        assert!(parse_naive_datetime("2026-10-05T09:15:30.123456").is_some());
+        assert_eq!(parse_naive_datetime("not-a-date"), None);
     }
 
     #[test]

@@ -8,7 +8,6 @@ use indexmap::IndexMap;
 use crate::accounts::Household;
 use crate::catalog::{
     Choice, PACK, Product, Qty, amount, combine, rupees, same_product, shown, size_of,
-    strip_quantity,
 };
 use crate::fill::{MAX_PACKS, Offer, cheapest};
 use crate::fmt::{capitalize_first, fmt_g, median_f64};
@@ -112,20 +111,14 @@ fn parts(take: &IndexMap<Product, i64>) -> String {
     let mut out = Vec::with_capacity(take.len());
     let mut last: Option<String> = None;
     for (p, &n) in take {
-        let stripped = strip_quantity(&p.name);
-        let trimmed = stripped.trim();
-        let name = if trimmed.is_empty() {
-            p.name.as_str()
-        } else {
-            trimmed
-        };
-        let prefix = if last.as_deref() == Some(name) {
+        let name = p.base_name();
+        let prefix = if last.as_deref() == Some(name.as_str()) {
             String::new()
         } else {
             format!("{name} ")
         };
         out.push(format!("{prefix}{} ×{n}", p.size).trim().to_string());
-        last = Some(name.to_string());
+        last = Some(name);
     }
     out.join(" + ")
 }

@@ -7,10 +7,9 @@ use chrono::{Local, NaiveDate, NaiveDateTime};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use uuid::Uuid;
 
 use crate::catalog::Qty;
-use crate::fmt::median_f64;
+use crate::fmt::{median_f64, parse_naive_datetime};
 use crate::store;
 
 const MAX_ORDERS: usize = 1000;
@@ -25,12 +24,6 @@ fn empty_map() -> Map<String, Value> {
     m.insert("others".to_string(), json!({}));
     m.insert("asked".to_string(), json!({}));
     m
-}
-
-fn parse_naive_datetime(s: &str) -> Option<NaiveDateTime> {
-    NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f")
-        .or_else(|_| NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f"))
-        .ok()
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -211,7 +204,7 @@ impl Ledger {
     }
 
     pub fn begin(&self, items: &[(String, Qty)], total: f64) -> String {
-        let order_id = Uuid::new_v4().simple().to_string()[..8].to_string();
+        let order_id = hex::encode(rand::random::<[u8; 4]>());
         let now = Local::now().naive_local();
         let order = OrderRecord {
             id: order_id.clone(),

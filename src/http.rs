@@ -32,6 +32,12 @@ impl HttpResponse {
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .get(&name.to_ascii_lowercase())
+            .or_else(|| {
+                self.headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                    .map(|(_, v)| v)
+            })
             .map(String::as_str)
     }
 }
@@ -62,7 +68,7 @@ static CRYPTO_INIT: OnceLock<()> = OnceLock::new();
 
 fn ensure_rustls_ring() {
     CRYPTO_INIT.get_or_init(|| {
-        // Use ring so builds do not require cmake/aws-lc-sys on dev hosts.
+        // Use ring so dev builds do not require cmake/aws-lc-sys; rustls deprecates it for lacking PQ.
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
@@ -153,12 +159,14 @@ mod tests {
     fn response_header_lookup_is_case_insensitive() {
         let mut headers = HashMap::new();
         headers.insert("mcp-session-id".to_string(), "s1".to_string());
+        headers.insert("X-Mixed-Case".to_string(), "v2".to_string());
         let resp = HttpResponse {
             status: 200,
             headers,
             body: Vec::new(),
         };
         assert_eq!(resp.header("MCP-Session-Id"), Some("s1"));
+        assert_eq!(resp.header("x-mixed-case"), Some("v2"));
         assert_eq!(resp.header("missing"), None);
     }
 

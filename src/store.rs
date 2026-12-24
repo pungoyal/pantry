@@ -7,7 +7,6 @@ use std::path::Path;
 use std::sync::{LazyLock, Mutex};
 
 use serde::Serialize;
-use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 use tempfile::Builder;
 
@@ -15,15 +14,6 @@ static LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
 fn lock() -> std::sync::MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// Reads JSON from `path`, returning `default` if the file does not exist.
-pub fn read<T: DeserializeOwned>(path: &Path, default: T) -> T {
-    match fs::read_to_string(path) {
-        Ok(raw) => serde_json::from_str(&raw).expect("corrupt JSON in store file"),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => default,
-        Err(e) => panic!("failed reading {}: {e}", path.display()),
-    }
 }
 
 /// Reads a JSON object from `path`, returning an empty map if missing.
@@ -104,15 +94,14 @@ mod tests {
         assert_eq!(mode, 0o600);
         let raw = fs::read_to_string(&path).unwrap();
         assert!(raw.contains("दूध") && raw.contains("₹30"));
-        let got: Value = read(&path, json!({}));
+        let got = read_map(&path);
         assert_eq!(got["item"], "दूध");
     }
 
     #[test]
-    fn missing_file_returns_default() {
+    fn missing_file_returns_empty_map() {
         let dir = tempfile::tempdir().unwrap();
-        let got: Value = read(&dir.path().join("nope.json"), json!({"ok": true}));
-        assert_eq!(got, json!({"ok": true}));
+        assert!(read_map(&dir.path().join("nope.json")).is_empty());
     }
 
     #[test]

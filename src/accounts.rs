@@ -3,10 +3,11 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use chrono::{Duration, Local, NaiveDateTime};
+use chrono::{Duration, Local};
 use serde_json::{Map, Value, json};
 
 use crate::catalog::Catalog;
+use crate::fmt::parse_naive_datetime;
 use crate::ledger::Ledger;
 use crate::store;
 
@@ -14,7 +15,7 @@ pub const INVITE_VALID_HOURS: i64 = 24;
 pub const INVITE_LETTERS: &str = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 pub const DEFAULT_DAILY_CAP: f64 = 1000.0;
 pub const DEFAULT_MIN_ORDER: f64 = 100.0;
-pub const DEFAULT_PLACE_ORDERS: bool = true;
+const DEFAULT_PLACE_ORDERS: bool = true;
 
 const SETTING_KEYS: &[&str] = &[
     "address_id",
@@ -41,12 +42,6 @@ fn default_household_value(owner: i64) -> Value {
         "place_orders": DEFAULT_PLACE_ORDERS,
         "owner": owner,
     })
-}
-
-fn parse_naive_datetime(s: &str) -> Option<NaiveDateTime> {
-    NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f")
-        .or_else(|_| NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f"))
-        .ok()
 }
 
 fn is_live(invite: &Value) -> bool {

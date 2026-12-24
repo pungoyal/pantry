@@ -8,7 +8,7 @@ use regex::Regex;
 use serde_json::{Map, Value, json};
 
 use crate::catalog::{Choice, Qty, amount, measure, normalize, shown};
-use crate::http::{HttpClient, HttpMethod, HttpRequest, HttpResponse, UreqHttpClient};
+use crate::http::{HttpClient, HttpMethod, HttpRequest, HttpResponse};
 
 pub const GEMINI_API_BASE: &str = "https://generativelanguage.googleapis.com/v1beta";
 pub const MODEL: &str = "gemini-helium";
@@ -469,10 +469,6 @@ pub struct GeminiReader {
 }
 
 impl GeminiReader {
-    pub fn new(api_key: impl Into<String>) -> Self {
-        Self::with_http(api_key, Arc::new(UreqHttpClient::new()))
-    }
-
     pub fn with_http(api_key: impl Into<String>, http: Arc<dyn HttpClient>) -> Self {
         Self {
             api_key: api_key.into(),
@@ -607,10 +603,6 @@ pub struct GeminiDecider {
 }
 
 impl GeminiDecider {
-    pub fn new(api_key: impl Into<String>) -> Self {
-        Self::with_http(api_key, Arc::new(UreqHttpClient::new()))
-    }
-
     pub fn with_http(api_key: impl Into<String>, http: Arc<dyn HttpClient>) -> Self {
         Self {
             api_key: api_key.into(),

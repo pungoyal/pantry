@@ -20,16 +20,6 @@ pub struct LogContext {
     fields: Map<String, Value>,
 }
 
-impl LogContext {
-    pub fn insert(&mut self, key: impl Into<String>, value: impl Into<Value>) {
-        self.fields.insert(key.into(), value.into());
-    }
-
-    pub fn fields(&self) -> &Map<String, Value> {
-        &self.fields
-    }
-}
-
 thread_local! {
     static CTX: RefCell<LogContext> = RefCell::new(LogContext::default());
 }
@@ -173,7 +163,7 @@ fn format_event_json(event: &Event<'_>, ctx_snapshot: &LogContext) -> Value {
         Value::String(visitor.msg.unwrap_or_default()),
     );
 
-    for (k, v) in ctx_snapshot.fields() {
+    for (k, v) in &ctx_snapshot.fields {
         obj.insert(k.clone(), v.clone());
     }
     for (k, v) in visitor.fields {

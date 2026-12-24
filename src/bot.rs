@@ -6,7 +6,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -16,7 +16,7 @@ use serde_json::{Map, Value, json};
 
 use crate::accounts::{Accounts, Household, HouseholdUpdate};
 use crate::catalog::{
-    Choice, Product, Qty, combine, grouped, normalize, plan, same_product, shown, strip_quantity,
+    Choice, Product, Qty, combine, grouped, normalize, plan, same_product, shown,
 };
 use crate::config::Config;
 use crate::fmt::{capitalize_first, fmt_g};
@@ -171,14 +171,7 @@ fn group_past(past: Vec<(Product, i64)>) -> Vec<(Choice, i64)> {
             }
             same.1 += count;
         } else {
-            let stripped = strip_quantity(&p.name);
-            let trimmed = stripped.trim();
-            let name = if trimmed.is_empty() {
-                p.name.clone()
-            } else {
-                trimmed.to_string()
-            };
-            groups.push((Choice::new(name, vec![p]), count, idx));
+            groups.push((Choice::new(p.base_name(), vec![p]), count, idx));
         }
     }
     groups.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
@@ -627,15 +620,19 @@ impl JobQueue {
         }
     }
 
+    fn lock(&self) -> MutexGuard<'_, JobQueueState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn push(&self, job: Job, ctx: LogContext) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.lock();
         st.queue.push_back((job, ctx));
         st.unfinished += 1;
         self.has_item.notify_one();
     }
 
     fn pop(&self) -> Option<(Job, LogContext)> {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.lock();
         while st.queue.is_empty() && !st.closed {
             st = self.has_item.wait(st).unwrap_or_else(|e| e.into_inner());
         }
@@ -643,7 +640,7 @@ impl JobQueue {
     }
 
     fn task_done(&self) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.lock();
         st.unfinished = st.unfinished.saturating_sub(1);
         if st.unfinished == 0 {
             self.all_done.notify_all();
@@ -651,21 +648,18 @@ impl JobQueue {
     }
 
     fn unfinished_tasks(&self) -> usize {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .unfinished
+        self.lock().unfinished
     }
 
     fn join(&self) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.lock();
         while st.unfinished > 0 {
             st = self.all_done.wait(st).unwrap_or_else(|e| e.into_inner());
         }
     }
 
     fn close(&self) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.lock();
         st.closed = true;
         self.has_item.notify_all();
     }
@@ -779,8 +773,25 @@ impl BotInner {
         }
     }
 
+    fn lock_state(&self) -> MutexGuard<'_, BotState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn alloc_token(&self) -> u64 {
         self.next_token.fetch_add(1, Ordering::SeqCst)
+    }
+
+    fn cancel_pending(&self) {
+        let senders: Vec<Sender<Option<Value>>> = {
+            let st = self.lock_state();
+            for handle in st.holds.values() {
+                handle.cancel();
+            }
+            st.replies.values().map(|e| e.tx.clone()).collect()
+        };
+        for tx in senders {
+            let _ = tx.send(None);
+        }
     }
 
     fn signal_stop(&self) {
@@ -812,10 +823,7 @@ impl BotInner {
             .tg
             .setup(NAME, COMMANDS, DESCRIPTION, SHORT)
             .expect("telegram setup failed");
-        {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.username = username.clone();
-        }
+        self.lock_state().username = username.clone();
         tracing::info!(
             bot_username = %username,
             households = self.accounts.all().len(),
@@ -837,7 +845,7 @@ impl BotInner {
         let heartbeat = Path::new(HEARTBEAT_PATH);
         while !self.stopping.load(Ordering::SeqCst) {
             touch_heartbeat(heartbeat);
-            let offset = self.state.lock().unwrap_or_else(|e| e.into_inner()).offset;
+            let offset = self.lock_state().offset;
             match self.deps.tg.updates(offset) {
                 Ok(updates) => {
                     for update in updates {
@@ -845,10 +853,7 @@ impl BotInner {
                         else {
                             continue;
                         };
-                        {
-                            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                            st.offset = Some(update_id + 1);
-                        }
+                        self.lock_state().offset = Some(update_id + 1);
                         logs::clear_context();
                         self.save();
                         logs::bind_context("update_id", update_id);
@@ -901,23 +906,14 @@ impl BotInner {
     fn drain(&self) {
         logs::clear_context();
         tracing::info!(jobs = self.jobs.unfinished_tasks(), "stopping");
-        let senders: Vec<Sender<Option<Value>>> = {
-            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            for handle in st.holds.values() {
-                handle.cancel();
-            }
-            st.replies.values().map(|e| e.tx.clone()).collect()
-        };
-        for tx in senders {
-            let _ = tx.send(None);
-        }
+        self.cancel_pending();
         self.jobs.join();
         tracing::info!("stopped");
     }
 
     /// Holds the state lock through `store::write` so an older state never lands last; never raises.
     fn save(&self) {
-        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = self.lock_state();
         let mut picking = Map::with_capacity(st.picking.len());
         for (pid, p) in &st.picking {
             picking.insert(pid.clone(), p.to_value());
@@ -951,7 +947,7 @@ impl BotInner {
                     fmt_g(total),
                     o.at
                 );
-                if self.say(hh.owner, &text, None, None, None).is_some() {
+                if self.tell(hh.owner, &text).is_some() {
                     hh.ledger().finish(&o.id, "unknown");
                 }
             }
@@ -1007,7 +1003,7 @@ impl BotInner {
             if self.stopping.load(Ordering::SeqCst) && !is_settled {
                 tracing::info!(reason = "restarting", "job dropped");
                 if !is_release {
-                    self.say(chat_id, NOT_REACHED, None, None, None);
+                    self.tell(chat_id, NOT_REACHED);
                 }
                 continue;
             }
@@ -1026,22 +1022,13 @@ impl BotInner {
                 }
                 Err(JobError::Shop(e)) => {
                     tracing::warn!(error = %e.logged, "job stopped by the shop");
-                    self.say(
-                        chat_id,
-                        &format!("❌ Couldn't order: {e}."),
-                        None,
-                        None,
-                        None,
-                    );
+                    self.tell(chat_id, &format!("❌ Couldn't order: {e}."));
                 }
                 Err(JobError::Other { kind, detail }) => {
                     tracing::error!(error = %detail, kind = %kind, "job failed");
-                    self.say(
+                    self.tell(
                         chat_id,
                         "Something went wrong. Nothing was ordered unless you got a ✅.",
-                        None,
-                        None,
-                        None,
                     );
                     self.alert(
                         self.cfg.admin_id,
@@ -1055,8 +1042,8 @@ impl BotInner {
 
     fn run_job(self: &Arc<Self>, job: Job, household: Option<Household>) -> Result<(), JobError> {
         match job {
-            Job::Health { admin_id } => {
-                self.health(admin_id);
+            Job::Health { .. } => {
+                self.health();
                 Ok(())
             }
             Job::Clear { chat_id, .. } => {
@@ -1167,7 +1154,7 @@ impl BotInner {
         }
     }
 
-    fn health(&self, _admin_id: i64) {
+    fn health(&self) {
         for hh in self.accounts.all() {
             logs::with_bound("household_id", hh.id.clone(), || {
                 match catch_unwind(AssertUnwindSafe(|| {
@@ -1207,10 +1194,14 @@ impl BotInner {
         }
     }
 
+    fn tell(&self, chat_id: i64, text: &str) -> Option<i64> {
+        self.say(chat_id, text, None, None, None)
+    }
+
     fn alert(&self, uid: i64, text: &str, buttons: Option<&[Button]>) {
         let now = Local::now().naive_local();
         let should_send = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.lock_state();
             let key = (uid, text.to_string());
             if let Some(last) = st.alerted.get(&key)
                 && now - *last < chrono::Duration::seconds(ALERT_REPEAT_SECS)
@@ -1247,13 +1238,7 @@ impl BotInner {
         }
 
         if private {
-            let reply_tx = self
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .replies
-                .get(&uid)
-                .map(|e| e.tx.clone());
+            let reply_tx = self.lock_state().replies.get(&uid).map(|e| e.tx.clone());
             if let Some(tx) = reply_tx {
                 tracing::info!("setup answer received");
                 let _ = tx.send(Some(msg.clone()));
@@ -1294,13 +1279,7 @@ impl BotInner {
         tracing::info!(kind = kind, private = private, "message received");
 
         if command == "/id" {
-            self.say(
-                chat_id,
-                &format!("Your Telegram id is {uid}."),
-                None,
-                None,
-                None,
-            );
+            self.tell(chat_id, &format!("Your Telegram id is {uid}."));
             return;
         }
         if command == "/start" && !arg.is_empty() {
@@ -1315,19 +1294,14 @@ impl BotInner {
                 } else {
                     first_name
                 };
-                self.say(
+                self.tell(
                     chat_id,
                     &format!(
                         "👋 Hi {display_name}! I order groceries from a voice note or a quick text.\n\nI'm invite-only, so I've asked the admin to let you in. I'll message you right here when you're in."
                     ),
-                    None,
-                    None,
-                    None,
                 );
                 if command == "/setup" {
-                    self.state
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
+                    self.lock_state()
                         .wants_setup
                         .insert(uid, first_name.to_string());
                 }
@@ -1343,7 +1317,7 @@ impl BotInner {
 
         if matches!(command, "/start" | "/help") {
             if hh.is_some() {
-                self.say(chat_id, HELP, None, None, None);
+                self.tell(chat_id, HELP);
             } else {
                 self.not_set_up(chat_id, &format!("{HELP}\n\n"));
             }
@@ -1353,12 +1327,9 @@ impl BotInner {
             if private {
                 self.start_setup(uid, user_first_name(user).to_string());
             } else {
-                self.say(
+                self.tell(
                     chat_id,
                     "Send /setup in a private chat with me: it needs your phone number and OTP.",
-                    None,
-                    None,
-                    None,
                 );
             }
             return;
@@ -1384,12 +1355,9 @@ impl BotInner {
             }
             "/basket" => {
                 if self.jobs.unfinished_tasks() > 0 {
-                    self.say(
+                    self.tell(
                         chat_id,
                         "An order is in progress; send /basket again once it's done.",
-                        None,
-                        None,
-                        None,
                     );
                 } else {
                     self.show_basket(chat_id, &hh);
@@ -1409,7 +1377,7 @@ impl BotInner {
                 } else {
                     "Nothing is due.".to_string()
                 };
-                self.say(chat_id, &text, None, None, None);
+                self.tell(chat_id, &text);
             }
             "/reset" => self.queue(Job::ResetCmd {
                 chat_id,
@@ -1427,13 +1395,7 @@ impl BotInner {
                     });
                 } else if !text.is_empty() && command.is_empty() {
                     if self.jobs.unfinished_tasks() > 0 {
-                        self.say(
-                            chat_id,
-                            "Another order is in progress; yours is next.",
-                            None,
-                            None,
-                            None,
-                        );
+                        self.tell(chat_id, "Another order is in progress; yours is next.");
                     }
                     self.queue(Job::Handle {
                         chat_id,
@@ -1632,7 +1594,7 @@ impl BotInner {
             words = text.split_whitespace().count(),
             "voice transcribed"
         );
-        self.say(chat_id, &format!("🎙️ Heard: \"{text}\""), None, None, None);
+        self.tell(chat_id, &format!("🎙️ Heard: \"{text}\""));
         if !text.is_empty() {
             self.handle(chat_id, uid, hh, &text)?;
         }
@@ -1706,7 +1668,7 @@ impl BotInner {
             && !r.reset_all
             && chat_id > 0
         {
-            self.say(chat_id, "I didn't catch any items.", None, None, None);
+            self.tell(chat_id, "I didn't catch any items.");
         }
         Ok(())
     }
@@ -1718,12 +1680,9 @@ impl BotInner {
         r: &Request,
     ) -> Result<Option<Address>, ShopError> {
         if r.add.is_empty() && hh.ledger().basket().is_empty() {
-            self.say(
+            self.tell(
                 chat_id,
                 "The basket is empty; send the items with the address.",
-                None,
-                None,
-                None,
             );
             return Ok(None);
         }
@@ -1765,14 +1724,11 @@ impl BotInner {
                 .map(|a| a.label.as_str())
                 .collect::<Vec<_>>()
                 .join(", ");
-            self.say(
+            self.tell(
                 chat_id,
                 &format!(
                     "Which saved address: {labels}? Nothing changed; send it again naming one."
                 ),
-                None,
-                None,
-                None,
             );
             return Ok(None);
         }
@@ -1791,13 +1747,7 @@ impl BotInner {
         let mut checks = Vec::new();
         for (name, qty) in changes {
             let Some(key) = catalog.lookup(name).filter(|k| basket.contains_key(k)) else {
-                self.say(
-                    chat_id,
-                    &format!("\"{name}\" isn't in the basket."),
-                    None,
-                    None,
-                    None,
-                );
+                self.tell(chat_id, &format!("\"{name}\" isn't in the basket."));
                 continue;
             };
             if qty.is_zero() {
@@ -1828,7 +1778,7 @@ impl BotInner {
         if !text.is_empty() {
             self.offer_now(chat_id, hh, &text);
         } else {
-            self.say(chat_id, "The basket is empty.", None, None, None);
+            self.tell(chat_id, "The basket is empty.");
         }
     }
 
@@ -1982,24 +1932,18 @@ impl BotInner {
                 .map(|(k, prod)| format!("{k} → {}", prod.label()))
                 .collect::<Vec<_>>()
                 .join(", ");
-            self.say(
+            self.tell(
                 chat_id,
                 &format!("Picked from past orders: {picked_text} (/reset to change)"),
-                None,
-                None,
-                None,
             );
         }
         let mut asks: Vec<Ask> = Vec::new();
         for (name, qty, choices) in found {
             if choices.is_empty() {
                 tracing::info!("item not found");
-                self.say(
+                self.tell(
                     chat_id,
                     &format!("Couldn't find \"{name}\" in the shop; leaving it out."),
-                    None,
-                    None,
-                    None,
                 );
             } else {
                 asks.push(Ask {
@@ -2012,7 +1956,7 @@ impl BotInner {
         }
         if asks.is_empty() && checks.is_empty() {
             if ready.is_empty() {
-                self.say(chat_id, "I didn't catch any items.", None, None, None);
+                self.tell(chat_id, "I didn't catch any items.");
                 return Ok(());
             }
             let addr = address.as_ref().map(|(id, l)| (id.as_str(), l.as_str()));
@@ -2029,13 +1973,7 @@ impl BotInner {
             } else {
                 "One question:"
             };
-            self.say(
-                chat_id,
-                &format!("Got: {}. {suffix}", format_items(&ready)),
-                None,
-                None,
-                None,
-            );
+            self.tell(chat_id, &format!("Got: {}. {suffix}", format_items(&ready)));
         }
         self.start_picking(chat_id, hh, asks, checks, when, address);
         Ok(())
@@ -2053,7 +1991,7 @@ impl BotInner {
         let now = now_epoch_secs();
         let pick_wait = self.deps.pick_wait_duration.as_secs_f64();
         let (pid, stale, asks_to_send, checks_to_send) = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.lock_state();
             let mine_keys: Vec<String> = st
                 .picking
                 .iter()
@@ -2131,47 +2069,48 @@ impl BotInner {
                 None,
                 None,
             );
-            self.record_ask_msg_id(chat_id, &pid, n, header_id);
+            self.record_pick_msg_id(chat_id, &pid, n, false, header_id);
             for (i, choice) in choices.iter().enumerate() {
                 let card_id = self.offer(chat_id, choice, &qty, &format!("{pid}:{n}:{i}"));
-                self.record_ask_msg_id(chat_id, &pid, n, card_id);
+                self.record_pick_msg_id(chat_id, &pid, n, false, card_id);
             }
         }
 
         for (n, check) in checks_to_send {
             let mid = self.send_check(chat_id, hh, &pid, n, &check);
-            self.record_check_msg_id(chat_id, &pid, n, mid);
+            self.record_pick_msg_id(chat_id, &pid, n, true, mid);
         }
 
         self.save();
     }
 
-    fn record_ask_msg_id(&self, chat_id: i64, pid: &str, n: usize, mid: Option<i64>) {
-        let mut already_answered = false;
-        {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(ask) = st.picking.get_mut(pid).and_then(|p| p.asks.get_mut(&n)) {
-                ask.ids.push(mid);
+    fn record_pick_msg_id(
+        &self,
+        chat_id: i64,
+        pid: &str,
+        n: usize,
+        is_check: bool,
+        mid: Option<i64>,
+    ) {
+        let recorded = {
+            let mut st = self.lock_state();
+            if let Some(p) = st.picking.get_mut(pid) {
+                let ids = if is_check {
+                    p.checks.get_mut(&n).map(|c| &mut c.ids)
+                } else {
+                    p.asks.get_mut(&n).map(|a| &mut a.ids)
+                };
+                if let Some(ids) = ids {
+                    ids.push(mid);
+                    true
+                } else {
+                    false
+                }
             } else {
-                already_answered = true;
+                false
             }
-        }
-        if already_answered && let Some(m) = mid {
-            self.deps.tg.remove_buttons(chat_id, m);
-        }
-    }
-
-    fn record_check_msg_id(&self, chat_id: i64, pid: &str, n: usize, mid: Option<i64>) {
-        let mut already_answered = false;
-        {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(check) = st.picking.get_mut(pid).and_then(|p| p.checks.get_mut(&n)) {
-                check.ids.push(mid);
-            } else {
-                already_answered = true;
-            }
-        }
-        if already_answered && let Some(m) = mid {
+        };
+        if !recorded && let Some(m) = mid {
             self.deps.tg.remove_buttons(chat_id, m);
         }
     }
@@ -2336,7 +2275,7 @@ impl BotInner {
         let mut follow_check: Option<Check> = None;
         let mut settled_picking: Option<Picking> = None;
         let (chat_id, name, result, ids) = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.lock_state();
             let Some(picking) = st.picking.get_mut(pid) else {
                 tracing::info!(reason = "stale or already answered", "pick ignored");
                 return;
@@ -2440,7 +2379,7 @@ impl BotInner {
         }
         if let Some(check) = follow_check {
             let mid = self.send_check(chat_id, hh, pid, n, &check);
-            self.record_check_msg_id(chat_id, pid, n, mid);
+            self.record_pick_msg_id(chat_id, pid, n, true, mid);
             self.save();
         }
         if let Some(picking) = settled_picking {
@@ -2481,7 +2420,7 @@ impl BotInner {
             self.show_basket(chat_id, hh);
             return Ok(());
         }
-        self.say(chat_id, "Nothing left to order.", None, None, None);
+        self.tell(chat_id, "Nothing left to order.");
         Ok(())
     }
 
@@ -2489,12 +2428,12 @@ impl BotInner {
         self.unhold(hh, None);
         self.withdraw(hh);
         hh.ledger().set_basket(&[]);
-        self.say(chat_id, "Basket emptied.", None, None, None);
+        self.tell(chat_id, "Basket emptied.");
     }
 
     fn drop_from_basket(&self, chat_id: i64, hh: &Household, keys: &HashSet<String>) {
         let changed_pick = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.lock_state();
             let mut changed = false;
             for p in st.picking.values_mut() {
                 if p.household == hh.id {
@@ -2532,7 +2471,7 @@ impl BotInner {
         if arg.is_empty() {
             let saved = hh.catalog().saved();
             if saved.is_empty() {
-                self.say(chat_id, "No saved products to reset.", None, None, None);
+                self.tell(chat_id, "No saved products to reset.");
                 return;
             }
             let lines: Vec<String> = saved
@@ -2602,40 +2541,28 @@ impl BotInner {
                 .map(|k| format!("\"{k}\""))
                 .collect::<Vec<_>>()
                 .join(", ");
-            self.say(
+            self.tell(
                 chat_id,
                 &format!("Reset {joined}. Next time you ask, I'll show you options to pick."),
-                None,
-                None,
-                None,
             );
         }
         for name in missing {
-            self.say(
-                chat_id,
-                &format!("No saved product for \"{name}\"."),
-                None,
-                None,
-                None,
-            );
+            self.tell(chat_id, &format!("No saved product for \"{name}\"."));
         }
     }
 
     fn reset_all(&self, chat_id: i64, hh: &Household) {
         let done = hh.catalog().reset_all();
         if done.is_empty() {
-            self.say(chat_id, "No saved products to reset.", None, None, None);
+            self.tell(chat_id, "No saved products to reset.");
             return;
         }
         let keys: HashSet<String> = done.iter().cloned().collect();
         self.drop_from_basket(chat_id, hh, &keys);
         tracing::info!(count = done.len(), all = true, "variants reset");
-        self.say(
+        self.tell(
             chat_id,
             "Reset all saved products. Next time you ask for an item, I'll show you options to pick.",
-            None,
-            None,
-            None,
         );
     }
 
@@ -2650,7 +2577,7 @@ impl BotInner {
             cancelled: Arc::clone(&cancelled),
         };
         {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.lock_state();
             if let Some(old) = st.holds.insert(hh.id.clone(), handle) {
                 old.cancel();
             }
@@ -2679,7 +2606,7 @@ impl BotInner {
     /// Returns `false` if there is no active hold, or its token does not match `expected_token`.
     fn unhold(&self, hh: &Household, expected_token: Option<u64>) -> bool {
         let current = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.lock_state();
             let matches = st
                 .holds
                 .get(&hh.id)
@@ -2723,7 +2650,7 @@ impl BotInner {
     fn has_open_picking(&self, hh: &Household) -> bool {
         let now = now_epoch_secs();
         let pick_wait = self.deps.pick_wait_duration.as_secs_f64();
-        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = self.lock_state();
         st.picking
             .values()
             .any(|p| p.household == hh.id && now - p.started < pick_wait)
@@ -2763,24 +2690,12 @@ impl BotInner {
         self.unhold(hh, None);
         self.withdraw(hh);
         if !items.is_empty() {
-            self.say(
-                chat_id,
-                &format!("Adding {} …", format_items(items)),
-                None,
-                None,
-                None,
-            );
+            self.tell(chat_id, &format!("Adding {} …", format_items(items)));
         } else if hh.ledger().basket().is_empty() {
-            self.say(
-                chat_id,
-                "The basket is empty, so nothing was ordered.",
-                None,
-                None,
-                None,
-            );
+            self.tell(chat_id, "The basket is empty, so nothing was ordered.");
             return Ok(());
         } else {
-            self.say(chat_id, "Placing the order …", None, None, None);
+            self.tell(chat_id, "Placing the order …");
         }
 
         let to = hh.ledger().address();
@@ -2889,21 +2804,18 @@ impl BotInner {
         };
 
         let msg = format!("{text}\n{details}").trim().to_string();
-        self.say(chat_id, &msg, None, None, None);
+        self.tell(chat_id, &msg);
         Ok(())
     }
 
     fn owner(&self, chat_id: i64, uid: i64, hh: &Household) -> bool {
         if hh.owner != uid {
-            self.say(
+            self.tell(
                 chat_id,
                 &format!(
                     "Only {}, who connected this account, can do that.",
                     self.accounts.name(hh.owner)
                 ),
-                None,
-                None,
-                None,
             );
         }
         hh.owner == uid
@@ -2931,14 +2843,9 @@ impl BotInner {
         if !self.accounts.allowed(new_uid) {
             self.accounts.allow(new_uid);
             tracing::info!(granted_user_id = new_uid, "access granted");
-            let wanted = self
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .wants_setup
-                .remove(&new_uid);
+            let wanted = self.lock_state().wants_setup.remove(&new_uid);
             if let Some(name) = wanted {
-                self.say(new_uid, "🎉 You're in!", None, None, None);
+                self.tell(new_uid, "🎉 You're in!");
                 self.start_setup(new_uid, name);
             } else {
                 self.not_set_up(new_uid, "🎉 You're in! ");
@@ -2950,10 +2857,9 @@ impl BotInner {
     fn start_setup(self: &Arc<Self>, uid: i64, name: String) {
         let (tx, rx) = mpsc::channel();
         let token = self.alloc_token();
-        {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.replies.insert(uid, SetupReplyEntry { token, tx });
-        }
+        self.lock_state()
+            .replies
+            .insert(uid, SetupReplyEntry { token, tx });
         let me = Arc::clone(self);
         thread::spawn(move || me.setup(uid, name, token, rx));
     }
@@ -2976,12 +2882,9 @@ impl BotInner {
             && mine.members.len() == 1
         {
             tracing::info!(reason = "owns an account", "invite rejected");
-            self.say(
+            self.tell(
                 chat_id,
                 "You have your own shop account here. /leave it first, then open the link.",
-                None,
-                None,
-                None,
             );
             return;
         }
@@ -3010,21 +2913,14 @@ impl BotInner {
         }
         let Some(hh) = self.accounts.join(uid, name, code) else {
             tracing::info!(reason = "expired or used", "invite rejected");
-            self.say(
+            self.tell(
                 chat_id,
                 "That invite link has expired or was used. Ask for a new one.",
-                None,
-                None,
-                None,
             );
             return;
         };
         tracing::info!(household_id = %hh.id, "household joined");
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .wants_setup
-            .remove(&uid);
+        self.lock_state().wants_setup.remove(&uid);
         let owner = self.accounts.name(hh.owner);
         let welcome = format!(
             "🎉 Welcome! You now order with {owner}'s shop account.\n\n{TRY}\n\n/help shows the rest."
@@ -3035,38 +2931,24 @@ impl BotInner {
         } else {
             name.to_string()
         };
-        self.say(
+        self.tell(
             hh.owner,
             &format!("👋 {who} joined your account and can order now."),
-            None,
-            None,
-            None,
         );
     }
 
     fn invite(&self, chat_id: i64, hh: &Household) {
-        self.say(
+        self.tell(
             chat_id,
             "Forward the next message to one person. The link works once, for 24 hours, and lets them order from your account and wallet.",
-            None,
-            None,
-            None,
         );
-        let username = self
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .username
-            .clone();
+        let username = self.lock_state().username.clone();
         let code = self.accounts.invite(&hh.id);
         let link = format!("https://t.me/{username}?start={code}");
         tracing::info!("invite created");
-        self.say(
+        self.tell(
             chat_id,
             &format!("🛒 Order our groceries with a voice note! Tap to join: {link}"),
-            None,
-            None,
-            None,
         );
     }
 
@@ -3128,12 +3010,9 @@ impl BotInner {
 
     fn leave(&self, chat_id: i64, uid: i64, hh: &Household, arg: &str) {
         if hh.members.len() == 1 && !arg.eq_ignore_ascii_case("yes") {
-            self.say(
+            self.tell(
                 chat_id,
                 "You're the only one here, so this deletes the account's login, picks and history. Send /leave yes to go ahead.",
-                None,
-                None,
-                None,
             );
             return;
         }
@@ -3156,23 +3035,14 @@ impl BotInner {
         );
         self.not_set_up(member, "You no longer order with that account. ");
         if chat_id != member {
-            self.say(
-                chat_id,
-                &format!("Removed {}.", self.accounts.name(member)),
-                None,
-                None,
-                None,
-            );
+            self.tell(chat_id, &format!("Removed {}.", self.accounts.name(member)));
         }
         if let Some(now) = self.accounts.get(&hh.id)
             && now.owner != hh.owner
         {
-            self.say(
+            self.tell(
                 now.owner,
                 "You now own this shop account. /setup to log it in with yours.",
-                None,
-                None,
-                None,
             );
         }
     }
@@ -3183,7 +3053,7 @@ impl BotInner {
         } else {
             "off, I ask first"
         };
-        self.say(
+        self.tell(
             chat_id,
             &format!(
                 "Delivery: {} (/setup to change)\nDaily limit: ₹{}, ₹{} spent today (/limit 1500)\nSmallest order: ₹{} (/minimum 99)\nPlacing orders: {ordering} (/ordering on or off)",
@@ -3192,93 +3062,65 @@ impl BotInner {
                 fmt_g(hh.ledger().spent_today()),
                 fmt_g(hh.min_order),
             ),
-            None,
-            None,
-            None,
         );
     }
 
     fn change(&self, chat_id: i64, hh: &Household, command: &str, arg: &str) {
         let cleaned = arg.trim_start_matches('₹').replace(',', "").to_lowercase();
-        let (key, example, update, turned_off) = match command {
-            "/limit" => match parse_rupees(&cleaned) {
-                Ok(v) => (
-                    "daily_cap",
-                    "1500",
-                    HouseholdUpdate {
-                        daily_cap: Some(v),
-                        ..Default::default()
-                    },
-                    false,
-                ),
-                Err(()) => {
-                    tracing::info!(setting = "daily_cap", "setting rejected");
-                    self.say(
-                        chat_id,
-                        &format!("For example: {command} 1500"),
-                        None,
-                        None,
-                        None,
-                    );
-                    return;
-                }
-            },
-            "/minimum" => match parse_rupees(&cleaned) {
-                Ok(v) => (
-                    "min_order",
-                    "99",
-                    HouseholdUpdate {
-                        min_order: Some(v),
-                        ..Default::default()
-                    },
-                    false,
-                ),
-                Err(()) => {
-                    tracing::info!(setting = "min_order", "setting rejected");
-                    self.say(
-                        chat_id,
-                        &format!("For example: {command} 99"),
-                        None,
-                        None,
-                        None,
-                    );
-                    return;
-                }
-            },
+        let parsed = match command {
+            "/limit" => parse_rupees(&cleaned)
+                .map(|v| {
+                    (
+                        "daily_cap",
+                        HouseholdUpdate {
+                            daily_cap: Some(v),
+                            ..Default::default()
+                        },
+                        false,
+                    )
+                })
+                .map_err(|()| ("daily_cap", "1500")),
+            "/minimum" => parse_rupees(&cleaned)
+                .map(|v| {
+                    (
+                        "min_order",
+                        HouseholdUpdate {
+                            min_order: Some(v),
+                            ..Default::default()
+                        },
+                        false,
+                    )
+                })
+                .map_err(|()| ("min_order", "99")),
             "/ordering" => match cleaned.as_str() {
-                "on" => (
+                "on" => Ok((
                     "place_orders",
-                    "on",
                     HouseholdUpdate {
                         place_orders: Some(true),
                         ..Default::default()
                     },
                     false,
-                ),
-                "off" => (
+                )),
+                "off" => Ok((
                     "place_orders",
-                    "on",
                     HouseholdUpdate {
                         place_orders: Some(false),
                         ..Default::default()
                     },
                     true,
-                ),
-                _ => {
-                    tracing::info!(setting = "place_orders", "setting rejected");
-                    self.say(
-                        chat_id,
-                        &format!("For example: {command} on"),
-                        None,
-                        None,
-                        None,
-                    );
-                    return;
-                }
+                )),
+                _ => Err(("place_orders", "on")),
             },
             _ => return,
         };
-        let _ = example;
+        let (key, update, turned_off) = match parsed {
+            Ok(v) => v,
+            Err((setting, example)) => {
+                tracing::info!(setting, "setting rejected");
+                self.tell(chat_id, &format!("For example: {command} {example}"));
+                return;
+            }
+        };
         self.accounts.update(&hh.id, update);
         if turned_off && self.unhold(hh, None) {
             self.queue(Job::Order {
@@ -3365,7 +3207,7 @@ impl BotInner {
         }
         impl Drop for SetupCleanup<'_> {
             fn drop(&mut self) {
-                let mut st = self.bot.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut st = self.bot.lock_state();
                 if st
                     .replies
                     .get(&self.uid)
@@ -3454,12 +3296,9 @@ impl BotInner {
         let tokens = login.enter_otp(&code)?;
         store::write(session, &tokens).map_err(|_| SetupError::Unexpected)?;
         tracing::info!("logged in");
-        self.say(
+        self.tell(
             uid,
             "✅ Logged in!\n\n📍 Step 3 of 3: where should orders go?",
-            None,
-            None,
-            None,
         );
         let address = {
             let mut z = self.deps.shop.open(session)?;
@@ -3582,10 +3421,6 @@ impl Bot {
         self.inner.start_worker();
     }
 
-    pub fn config(&self) -> &Config {
-        &self.inner.cfg
-    }
-
     pub fn accounts(&self) -> &Accounts {
         &self.inner.accounts
     }
@@ -3595,27 +3430,15 @@ impl Bot {
     }
 
     pub fn offset(&self) -> Option<i64> {
-        self.inner
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .offset
+        self.inner.lock_state().offset
     }
 
     pub fn set_offset(&self, offset: Option<i64>) {
-        self.inner
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .offset = offset;
+        self.inner.lock_state().offset = offset;
     }
 
     pub fn set_stopping(&self) {
         self.inner.signal_stop();
-    }
-
-    pub fn is_stopping(&self) -> bool {
-        self.inner.stopping.load(Ordering::SeqCst)
     }
 
     pub fn drain(&self) {
@@ -3630,8 +3453,8 @@ impl Bot {
         self.inner.save();
     }
 
-    pub fn health(&self, admin_id: i64) {
-        self.inner.health(admin_id);
+    pub fn health(&self) {
+        self.inner.health();
     }
 
     pub fn on_message(&self, msg: &Value) {
@@ -3704,43 +3527,23 @@ impl Bot {
     }
 
     pub fn has_holds(&self) -> bool {
-        !self
-            .inner
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .holds
-            .is_empty()
+        !self.inner.lock_state().holds.is_empty()
     }
 
     pub fn has_hold(&self, household_id: &str) -> bool {
-        self.inner
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .holds
-            .contains_key(household_id)
+        self.inner.lock_state().holds.contains_key(household_id)
     }
 
     pub fn hold_token(&self, household_id: &str) -> Option<u64> {
         self.inner
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_state()
             .holds
             .get(household_id)
             .map(|h| h.token)
     }
 
-    pub fn cancel_holds(&self) {
-        let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        for handle in st.holds.values() {
-            handle.cancel();
-        }
-    }
-
     pub fn with_picking<R>(&self, f: impl FnOnce(&mut IndexMap<String, Picking>) -> R) -> R {
-        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.inner.lock_state();
         f(&mut st.picking)
     }
 }
@@ -3748,16 +3551,7 @@ impl Bot {
 impl Drop for Bot {
     fn drop(&mut self) {
         self.inner.signal_stop();
-        let senders: Vec<Sender<Option<Value>>> = {
-            let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-            for handle in st.holds.values() {
-                handle.cancel();
-            }
-            st.replies.values().map(|e| e.tx.clone()).collect()
-        };
-        for tx in senders {
-            let _ = tx.send(None);
-        }
+        self.inner.cancel_pending();
         self.inner.jobs.close();
     }
 }

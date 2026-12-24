@@ -9,7 +9,7 @@ use std::time::Duration;
 use serde_json::{Map, Value, json};
 use url::form_urlencoded;
 
-use crate::http::{HttpClient, HttpMethod, HttpRequest, UreqHttpClient};
+use crate::http::{HttpClient, HttpMethod, HttpRequest};
 
 /// Default HTTP timeout for Telegram Bot API calls (seconds).
 pub const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(40);
@@ -83,10 +83,6 @@ impl fmt::Debug for Telegram {
 }
 
 impl Telegram {
-    pub fn new(token: impl Into<String>) -> Self {
-        Self::with_http(token, Arc::new(UreqHttpClient::new()))
-    }
-
     pub fn with_http(token: impl Into<String>, http: Arc<dyn HttpClient>) -> Self {
         let token = token.into();
         Self {
