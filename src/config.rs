@@ -8,8 +8,6 @@ use std::path::PathBuf;
 pub struct Config {
     pub telegram_token: String,
     pub admin_id: i64,
-    pub whisper_model: String,
-    pub whisper_dir: PathBuf,
     pub data_dir: PathBuf,
     pub health_hour: u32,
     pub gemini_api_key: String,
@@ -39,9 +37,6 @@ where
     let admin_id = admin_raw
         .parse::<i64>()
         .map_err(|_| format!("TELEGRAM_ADMIN_ID is not an integer: {admin_raw}"))?;
-    let whisper_model = lookup("WHISPER_MODEL").unwrap_or_else(|| "small".to_string());
-    let whisper_dir =
-        PathBuf::from(lookup("WHISPER_DIR").unwrap_or_else(|| "/opt/whisper".to_string()));
     let data_dir = PathBuf::from(lookup("DATA_DIR").unwrap_or_else(|| "/data".to_string()));
     let health_raw = lookup("HEALTH_CHECK_HOUR").unwrap_or_else(|| "9".to_string());
     let health_hour = health_raw
@@ -52,8 +47,6 @@ where
     Ok(Config {
         telegram_token,
         admin_id,
-        whisper_model,
-        whisper_dir,
         data_dir,
         health_hour,
         gemini_api_key,
@@ -90,7 +83,6 @@ mod tests {
         env.insert("GEMINI_API_KEY", "gemkey");
         let cfg = load_from(map_lookup(&env)).unwrap();
         assert_eq!(cfg.gemini_api_key, "gemkey");
-        assert_eq!(cfg.whisper_model, "small");
         assert_eq!(cfg.data_dir, PathBuf::from("/data"));
         assert_eq!(cfg.health_hour, 9);
     }

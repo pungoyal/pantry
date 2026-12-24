@@ -1,161 +1,374 @@
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
-use std::thread;
+use std::collections::{HashMap, VecDeque};
+use std::fs::{self, File};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use serde_json::{Value, json};
+use tracing::field::{Field, Visit};
+use tracing::{Event, Subscriber};
+use tracing_subscriber::layer::{Context, Layer};
+use tracing_subscriber::prelude::*;
+
+use pantry::http::{HttpClient, HttpError, HttpMethod, HttpRequest, HttpResponse};
+use pantry::intent::GEMINI_API_BASE;
 use pantry::speech::{
-    PROMPT_PREFIX, SpeechError, SpeechModel, Transcribe, WhisperTranscriber, build_prompt,
-    decode_f32le, splice_segments, trim_silence,
+    GeminiTranscriber, MAX_AUDIO_BYTES, MAX_VOCAB_ITEMS, MODEL, SpeechError, TRANSCRIBE_ATTEMPTS,
+    Transcribe, audio_mime_type, build_vocabulary, check_with_retry_delay,
 };
 
-struct FakeModel {
-    seen_prompts: Arc<Mutex<Vec<String>>>,
+struct MockHttp {
+    responses: Mutex<VecDeque<Result<HttpResponse, HttpError>>>,
+    requests: Mutex<Vec<HttpRequest>>,
 }
 
-impl SpeechModel for FakeModel {
-    fn transcribe_segments(&self, _audio: &Path, prompt: &str) -> Result<Vec<String>, SpeechError> {
-        self.seen_prompts.lock().unwrap().push(prompt.to_string());
-        Ok(vec![" do anda ".to_string()])
+impl MockHttp {
+    fn new(responses: Vec<Result<HttpResponse, HttpError>>) -> Arc<Self> {
+        Arc::new(Self {
+            responses: Mutex::new(responses.into()),
+            requests: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn requests(&self) -> Vec<HttpRequest> {
+        self.requests.lock().unwrap().clone()
     }
 }
 
-// --- Ported from tests/test_speech.py ---
-
-#[test]
-fn voice_note_during_startup_load_waits_for_it_instead_of_loading_again() {
-    let (loading_tx, loading_rx) = mpsc::channel::<()>();
-    let (release_tx, release_rx) = mpsc::channel::<()>();
-    let release_rx = Arc::new(Mutex::new(release_rx));
-    let made = Arc::new(AtomicUsize::new(0));
-    let seen_prompts = Arc::new(Mutex::new(Vec::new()));
-
-    let made_clone = Arc::clone(&made);
-    let prompts_clone = Arc::clone(&seen_prompts);
-    let loader = Arc::new(move |_path: &Path| {
-        made_clone.fetch_add(1, Ordering::SeqCst);
-        let _ = loading_tx.send(());
-        release_rx
+impl HttpClient for MockHttp {
+    fn send(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
+        self.requests.lock().unwrap().push(req);
+        self.responses
             .lock()
             .unwrap()
-            .recv_timeout(Duration::from_secs(5))
-            .expect("timed out waiting for release");
-        Ok(Arc::new(FakeModel {
-            seen_prompts: Arc::clone(&prompts_clone),
-        }) as Arc<dyn SpeechModel>)
-    });
-
-    let transcriber = Arc::new(WhisperTranscriber::with_loader("small", loader));
-
-    let t_startup = Arc::clone(&transcriber);
-    let startup = thread::spawn(move || t_startup.load().unwrap());
-
-    loading_rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("timed out waiting for loader to start");
-
-    let t_note = Arc::clone(&transcriber);
-    let note = thread::spawn(move || {
-        t_note
-            .transcribe(Path::new("note.ogg"), &["anda".to_string()])
-            .unwrap()
-    });
-
-    release_tx.send(()).unwrap();
-    startup.join().unwrap();
-    let heard = note.join().unwrap();
-
-    assert_eq!(heard, "do anda");
-    assert_eq!(made.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        *seen_prompts.lock().unwrap(),
-        vec![build_prompt(&["anda".to_string()])]
-    );
-}
-
-// --- Additional unit tests ---
-
-#[test]
-fn build_prompt_uses_prefix_and_caps_at_80_items() {
-    assert_eq!(build_prompt(&[]), format!("{PROMPT_PREFIX}."));
-    assert_eq!(
-        build_prompt(&["anda".to_string(), "doodh".to_string()]),
-        format!("{PROMPT_PREFIX}anda, doodh.")
-    );
-
-    let vocab: Vec<String> = (1..=100).map(|i| format!("item{i}")).collect();
-    let prompt = build_prompt(&vocab);
-    assert!(prompt.starts_with(PROMPT_PREFIX));
-    assert!(prompt.ends_with("item80."));
-    assert!(!prompt.contains("item81"));
-}
-
-#[test]
-fn decode_f32le_parses_samples_and_rejects_truncated_stream() {
-    let samples = [0.0_f32, -0.5_f32, 0.25_f32, 1.0_f32];
-    let mut bytes = Vec::new();
-    for s in samples {
-        bytes.extend_from_slice(&s.to_le_bytes());
+            .pop_front()
+            .unwrap_or_else(|| Err(HttpError::transport("mock", "no mock response")))
     }
-    assert_eq!(decode_f32le(&bytes).unwrap(), samples);
-    assert!(decode_f32le(&[]).unwrap().is_empty());
+}
 
-    let err = decode_f32le(&[0u8, 1, 2]).unwrap_err();
-    assert!(matches!(err, SpeechError::Decode(_)));
+fn json_resp(status: u16, body: Value) -> Result<HttpResponse, HttpError> {
+    Ok(HttpResponse {
+        status,
+        headers: HashMap::from([("content-type".to_string(), "application/json".to_string())]),
+        body: serde_json::to_vec(&body).unwrap(),
+    })
+}
+
+fn ok_transcript(parts: Value) -> Result<HttpResponse, HttpError> {
+    json_resp(
+        200,
+        json!({
+            "candidates": [
+                {
+                    "content": { "role": "model", "parts": parts },
+                    "finishReason": "STOP"
+                }
+            ],
+            "usageMetadata": {
+                "promptTokenCount": 75,
+                "candidatesTokenCount": 6
+            }
+        }),
+    )
 }
 
 #[test]
-fn trim_silence_drops_leading_and_trailing_silence_and_handles_all_silence() {
-    assert!(trim_silence(&[]).is_empty());
-    assert!(trim_silence(&vec![0.0_f32; 16_000]).is_empty());
+fn transcribe_sends_expected_wire_request_and_joins_code_switched_parts() {
+    let dir = tempfile::tempdir().unwrap();
+    let audio = dir.path().join("voice.oga");
+    let raw_bytes = b"OggS\x00fake-opus-voice-note";
+    fs::write(&audio, raw_bytes).unwrap();
 
-    // 2 seconds silence + 0.3 seconds speech + 2 seconds silence at 16 kHz.
-    let mut samples = vec![0.0_f32; 32_000];
-    samples.extend(vec![0.2_f32; 4_800]);
-    samples.extend(vec![0.0_f32; 32_000]);
+    let http = MockHttp::new(vec![ok_transcript(json!([
+        {
+            "text": "bread aur",
+            "audioTranscription": { "text": "bread aur" }
+        },
+        {
+            "text": "do anda",
+            "audioTranscription": { "text": "do anda" }
+        }
+    ]))]);
+    let transcriber =
+        GeminiTranscriber::with_http("secret-key", http.clone()).with_retry_delay(Duration::ZERO);
 
-    let trimmed = trim_silence(&samples);
-    assert!(!trimmed.is_empty());
-    assert!(trimmed.len() < samples.len());
-    // Active region plus 300ms padding on each side should be retained.
-    assert!(trimmed.iter().any(|&s| (s - 0.2).abs() < f32::EPSILON));
-}
+    let vocab = vec!["anda".to_string(), "doodh".to_string()];
+    let text = transcriber.transcribe(&audio, &vocab).unwrap();
+    assert_eq!(text, "bread aur do anda");
 
-#[test]
-fn splice_segments_extracts_and_deduplicates_overlapping_centisecond_ranges() {
-    let samples: Vec<f32> = (0..1600).map(|i| i as f32).collect(); // 100 ms (10 cs) at 16 kHz
-    assert!(splice_segments(&samples, &[]).is_empty());
-    // 1..3 cs = [160..480), overlapping 2..5 cs = [480..800), plus 8..20 cs clamped to [1280..1600).
-    let spliced = splice_segments(&samples, &[(1.0, 3.0), (2.0, 5.0), (8.0, 20.0), (4.0, 4.0)]);
-    assert_eq!(spliced.len(), (800 - 160) + (1600 - 1280));
-    assert_eq!(spliced[0], 160.0);
-    assert_eq!(spliced[639], 799.0);
-    assert_eq!(spliced[640], 1280.0);
-    assert_eq!(*spliced.last().unwrap(), 1599.0);
-}
-
-#[test]
-fn model_path_resolves_short_name_and_explicit_paths() {
-    let short = WhisperTranscriber::new("small", "/opt/whisper");
+    let reqs = http.requests();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].method, HttpMethod::Post);
     assert_eq!(
-        short.model_path(),
-        Path::new("/opt/whisper/ggml-small-q8_0.bin")
+        reqs[0].url,
+        format!("{GEMINI_API_BASE}/models/{MODEL}:generateContent")
+    );
+    assert!(
+        reqs[0]
+            .headers
+            .iter()
+            .any(|(k, v)| k == "x-goog-api-key" && v == "secret-key")
     );
 
-    let bin = WhisperTranscriber::new("custom.bin", "/opt/whisper");
-    assert_eq!(bin.model_path(), Path::new("custom.bin"));
-
-    let abs = WhisperTranscriber::new("/models/my-model", "/opt/whisper");
-    assert_eq!(abs.model_path(), PathBuf::from("/models/my-model"));
+    let payload: Value = serde_json::from_slice(reqs[0].body.as_deref().unwrap()).unwrap();
+    let inline = &payload["contents"][0]["parts"][0]["inlineData"];
+    assert_eq!(inline["mimeType"], "audio/ogg");
+    assert_eq!(inline["data"], STANDARD.encode(raw_bytes));
+    assert_eq!(
+        payload["generationConfig"]["audioTranscriptionConfig"]["customVocabulary"],
+        json!(["anda", "doodh"])
+    );
 }
 
-#[cfg(not(feature = "whisper"))]
 #[test]
-fn default_loader_returns_not_compiled_without_whisper_feature() {
-    let t = WhisperTranscriber::new("small", "/opt/whisper");
-    assert!(matches!(t.load(), Err(SpeechError::NotCompiled)));
+fn transcribe_falls_back_to_part_text_and_skips_thoughts() {
+    let dir = tempfile::tempdir().unwrap();
+    let audio = dir.path().join("clip.mp3");
+    fs::write(&audio, b"ID3fake-mp3").unwrap();
+
+    let http = MockHttp::new(vec![ok_transcript(json!([
+        { "thought": true, "text": "internal thought" },
+        { "text": "  ek doodh  " }
+    ]))]);
+    let transcriber =
+        GeminiTranscriber::with_http("k", http.clone()).with_retry_delay(Duration::ZERO);
+
+    let text = transcriber.transcribe(&audio, &[]).unwrap();
+    assert_eq!(text, "ek doodh");
+
+    let payload: Value =
+        serde_json::from_slice(http.requests()[0].body.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        payload["contents"][0]["parts"][0]["inlineData"]["mimeType"],
+        "audio/mpeg"
+    );
+    assert!(payload.get("generationConfig").is_none());
+}
+
+#[test]
+fn audio_mime_type_maps_supported_extensions_and_defaults_to_ogg() {
+    let cases = [
+        ("note.oga", "audio/ogg"),
+        ("note.OGG", "audio/ogg"),
+        ("track.mp3", "audio/mpeg"),
+        ("memo.m4a", "audio/m4a"),
+        ("memo.mp4", "audio/m4a"),
+        ("clip.wav", "audio/wav"),
+        ("clip.flac", "audio/flac"),
+        ("clip.aac", "audio/aac"),
+        ("clip.webm", "audio/webm"),
+        ("clip.opus", "audio/opus"),
+        ("clip.aiff", "audio/aiff"),
+        ("clip.aif", "audio/aiff"),
+        ("clip.unknown", "audio/ogg"),
+        ("no_extension", "audio/ogg"),
+    ];
+    for (name, expected) in cases {
+        assert_eq!(audio_mime_type(Path::new(name)), expected, "for {name}");
+    }
+}
+
+#[test]
+fn build_vocabulary_trims_deduplicates_and_caps_at_limit() {
+    let input = vec![
+        "  anda  ".to_string(),
+        "".to_string(),
+        "   ".to_string(),
+        "doodh".to_string(),
+        "anda".to_string(),
+        "kela".to_string(),
+    ];
+    assert_eq!(build_vocabulary(&input), vec!["anda", "doodh", "kela"]);
+
+    let large: Vec<String> = (1..=(MAX_VOCAB_ITEMS + 50))
+        .map(|i| format!("item{i}"))
+        .collect();
+    let built = build_vocabulary(&large);
+    assert_eq!(built.len(), MAX_VOCAB_ITEMS);
+    assert_eq!(built.first().unwrap(), "item1");
+    assert_eq!(built.last().unwrap(), &format!("item{MAX_VOCAB_ITEMS}"));
+}
+
+#[test]
+fn empty_file_and_silence_responses_return_empty_string() {
+    let dir = tempfile::tempdir().unwrap();
+    let empty = dir.path().join("empty.oga");
+    fs::write(&empty, b"").unwrap();
+
+    let http = MockHttp::new(vec![]);
+    let transcriber =
+        GeminiTranscriber::with_http("k", http.clone()).with_retry_delay(Duration::ZERO);
+    assert_eq!(transcriber.transcribe(&empty, &[]).unwrap(), "");
+    assert!(http.requests().is_empty());
+
+    let audio = dir.path().join("silence.oga");
+    fs::write(&audio, b"silent-bytes").unwrap();
+    let http = MockHttp::new(vec![
+        json_resp(200, json!({ "candidates": [] })),
+        ok_transcript(json!([{ "text": "   " }])),
+    ]);
+    let transcriber = GeminiTranscriber::with_http("k", http).with_retry_delay(Duration::ZERO);
+    assert_eq!(transcriber.transcribe(&audio, &[]).unwrap(), "");
+    assert_eq!(transcriber.transcribe(&audio, &[]).unwrap(), "");
+}
+
+#[test]
+fn rejects_non_stop_finish_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let audio = dir.path().join("voice.oga");
+    fs::write(&audio, b"bytes").unwrap();
+
+    let http = MockHttp::new(vec![json_resp(
+        200,
+        json!({
+            "candidates": [{ "finishReason": "SAFETY" }]
+        }),
+    )]);
+    let transcriber = GeminiTranscriber::with_http("k", http).with_retry_delay(Duration::ZERO);
+    let err = transcriber.transcribe(&audio, &[]).unwrap_err();
+    assert!(matches!(err, SpeechError::InvalidReply(ref r) if r == "SAFETY"));
+}
+
+#[test]
+fn rejects_audio_exceeding_max_size_without_calling_api() {
+    let dir = tempfile::tempdir().unwrap();
+    let big = dir.path().join("huge.oga");
+    let file = File::create(&big).unwrap();
+    file.set_len(MAX_AUDIO_BYTES as u64 + 1).unwrap();
+
+    let http = MockHttp::new(vec![]);
+    let transcriber =
+        GeminiTranscriber::with_http("k", http.clone()).with_retry_delay(Duration::ZERO);
+    let err = transcriber.transcribe(&big, &[]).unwrap_err();
     assert!(matches!(
-        t.transcribe(Path::new("note.ogg"), &[]),
-        Err(SpeechError::NotCompiled)
+        err,
+        SpeechError::TooLarge {
+            size,
+            limit: MAX_AUDIO_BYTES
+        } if size == MAX_AUDIO_BYTES as u64 + 1
     ));
+    assert!(http.requests().is_empty());
+}
+
+#[test]
+fn retries_transient_errors_and_does_not_retry_client_4xx() {
+    let dir = tempfile::tempdir().unwrap();
+    let audio = dir.path().join("voice.oga");
+    fs::write(&audio, b"audio-data").unwrap();
+
+    // Transient 503 -> transport error -> 200 succeeds on attempt 3.
+    let http = MockHttp::new(vec![
+        json_resp(503, json!({ "error": { "message": "unavailable" } })),
+        Err(HttpError::transport("timeout", "timed out")),
+        ok_transcript(json!([{ "audioTranscription": { "text": "2 milk" } }])),
+    ]);
+    let transcriber =
+        GeminiTranscriber::with_http("k", http.clone()).with_retry_delay(Duration::ZERO);
+    assert_eq!(transcriber.transcribe(&audio, &[]).unwrap(), "2 milk");
+    assert_eq!(http.requests().len(), TRANSCRIBE_ATTEMPTS);
+
+    // Non-retryable 400 fails immediately on attempt 1.
+    let http = MockHttp::new(vec![
+        json_resp(400, json!({ "error": { "message": "bad audio" } })),
+        ok_transcript(json!([{ "text": "never reached" }])),
+    ]);
+    let transcriber =
+        GeminiTranscriber::with_http("k", http.clone()).with_retry_delay(Duration::ZERO);
+    let err = transcriber.transcribe(&audio, &[]).unwrap_err();
+    assert!(matches!(err, SpeechError::Api { status: 400, .. }));
+    assert_eq!(http.requests().len(), 1);
+}
+
+#[test]
+fn check_probes_speech_model_and_retries_transient_5xx() {
+    let http = MockHttp::new(vec![
+        json_resp(503, json!({ "error": "unavailable" })),
+        json_resp(200, json!({ "name": format!("models/{MODEL}") })),
+    ]);
+    check_with_retry_delay("secret-key", http.as_ref(), Duration::ZERO).unwrap();
+    let reqs = http.requests();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0].method, HttpMethod::Get);
+    assert_eq!(reqs[0].url, format!("{GEMINI_API_BASE}/models/{MODEL}"));
+    assert!(
+        reqs[0]
+            .headers
+            .iter()
+            .any(|(k, v)| k == "x-goog-api-key" && v == "secret-key")
+    );
+
+    let http = MockHttp::new(vec![json_resp(403, json!({ "error": "forbidden" }))]);
+    let err = check_with_retry_delay("bad-key", http.as_ref(), Duration::ZERO).unwrap_err();
+    assert!(matches!(err, SpeechError::Api { status: 403, .. }));
+    assert_eq!(http.requests().len(), 1);
+}
+
+#[test]
+fn logs_and_errors_never_contain_transcript_or_api_key() {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static EVENTS: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+    }
+    struct ThreadLocalCapture;
+    struct RecordAll(String);
+    impl Visit for RecordAll {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            self.0.push_str(&format!(" {}={value:?}", field.name()));
+        }
+        fn record_str(&mut self, field: &Field, value: &str) {
+            self.0.push_str(&format!(" {}={value}", field.name()));
+        }
+    }
+    impl<S: Subscriber> Layer<S> for ThreadLocalCapture {
+        fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
+            EVENTS.with(|cell| {
+                if let Some(buf) = cell.borrow_mut().as_mut() {
+                    let mut rec = RecordAll(String::new());
+                    event.record(&mut rec);
+                    buf.push(rec.0);
+                }
+            });
+        }
+    }
+
+    static INIT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    INIT.get_or_init(|| {
+        let subscriber = tracing_subscriber::registry().with(ThreadLocalCapture);
+        let _ = tracing::subscriber::set_global_default(subscriber);
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let audio = dir.path().join("voice.oga");
+    fs::write(&audio, b"voice-bytes").unwrap();
+
+    let api_key = "SUPER_SECRET_GEMINI_KEY_98765";
+    let secret_transcript = "private household paneer order xyzzy";
+
+    let http = MockHttp::new(vec![
+        ok_transcript(json!([{ "audioTranscription": { "text": secret_transcript } }])),
+        json_resp(401, json!({ "error": { "message": "API key invalid" } })),
+    ]);
+    let transcriber = GeminiTranscriber::with_http(api_key, http).with_retry_delay(Duration::ZERO);
+
+    EVENTS.with(|cell| *cell.borrow_mut() = Some(Vec::new()));
+    let heard = transcriber.transcribe(&audio, &[]).unwrap();
+    let err = transcriber.transcribe(&audio, &[]).unwrap_err();
+    let logged = EVENTS
+        .with(|cell| cell.borrow_mut().take().unwrap_or_default())
+        .join("\n");
+
+    assert_eq!(heard, secret_transcript);
+    assert!(logged.contains("audio transcribed"), "got {logged}");
+    assert!(
+        !logged.contains(secret_transcript),
+        "leaked transcript: {logged}"
+    );
+    assert!(!logged.contains(api_key), "leaked key: {logged}");
+    assert!(
+        !err.to_string().contains(api_key),
+        "leaked key in error: {err}"
+    );
 }

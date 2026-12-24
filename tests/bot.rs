@@ -706,10 +706,6 @@ impl FakeTranscriber {
 }
 
 impl Transcribe for FakeTranscriber {
-    fn load(&self) -> Result<(), SpeechError> {
-        Ok(())
-    }
-
     fn transcribe(&self, _audio: &Path, _vocabulary: &[String]) -> Result<String, SpeechError> {
         Ok(self.result.lock().unwrap().clone())
     }
@@ -744,8 +740,6 @@ impl Harness {
         let cfg = Config {
             telegram_token: "token".to_string(),
             admin_id: ADMIN,
-            whisper_model: "small".to_string(),
-            whisper_dir: dir.path().to_path_buf(),
             data_dir: dir.path().to_path_buf(),
             health_hour: 9,
             gemini_api_key: "key".to_string(),

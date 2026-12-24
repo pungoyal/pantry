@@ -10,6 +10,7 @@ use serde_json::{Map, Value, json};
 use crate::catalog::{Choice, Qty, amount, measure, normalize, shown};
 use crate::fmt::round_decimals;
 use crate::http::{HttpClient, HttpMethod, HttpRequest, HttpResponse};
+use crate::logs;
 
 pub const GEMINI_API_BASE: &str = "https://generativelanguage.googleapis.com/v1beta";
 pub const MODEL: &str = "gemini-helium";
@@ -356,7 +357,7 @@ fn sleep_backoff(initial: Duration, attempt: usize) {
     std::thread::sleep(delay);
 }
 
-fn send_with_retries(
+pub(crate) fn send_with_retries(
     http: &dyn HttpClient,
     req: &HttpRequest,
     attempts: usize,
@@ -393,6 +394,28 @@ fn send_with_retries(
     unreachable!("max_attempts is at least 1")
 }
 
+pub(crate) fn check_model(
+    api_key: &str,
+    model: &str,
+    http: &dyn HttpClient,
+    timeout: Duration,
+    attempts: usize,
+    initial_backoff: Duration,
+) -> Result<(), IntentError> {
+    let req = HttpRequest {
+        method: HttpMethod::Get,
+        url: format!("{GEMINI_API_BASE}/models/{model}"),
+        headers: vec![
+            ("x-goog-api-key".to_string(), api_key.to_string()),
+            ("accept".to_string(), "application/json".to_string()),
+        ],
+        body: None,
+        timeout,
+    };
+    send_with_retries(http, &req, attempts, initial_backoff)?;
+    Ok(())
+}
+
 /// Verifies the Gemini API key and configured model without spending generation tokens.
 pub fn check(api_key: &str, http: &dyn HttpClient) -> Result<(), IntentError> {
     check_with_retry_delay(api_key, http, DEFAULT_RETRY_DELAY)
@@ -404,18 +427,14 @@ pub fn check_with_retry_delay(
     http: &dyn HttpClient,
     initial_backoff: Duration,
 ) -> Result<(), IntentError> {
-    let req = HttpRequest {
-        method: HttpMethod::Get,
-        url: format!("{GEMINI_API_BASE}/models/{MODEL}"),
-        headers: vec![
-            ("x-goog-api-key".to_string(), api_key.to_string()),
-            ("accept".to_string(), "application/json".to_string()),
-        ],
-        body: None,
-        timeout: Duration::from_secs(READER_TIMEOUT_SECS),
-    };
-    send_with_retries(http, &req, READER_ATTEMPTS, initial_backoff)?;
-    Ok(())
+    check_model(
+        api_key,
+        MODEL,
+        http,
+        Duration::from_secs(READER_TIMEOUT_SECS),
+        READER_ATTEMPTS,
+        initial_backoff,
+    )
 }
 
 pub trait IntentReader: Send + Sync {
@@ -465,7 +484,7 @@ fn extract_candidate_text(candidate: &Value) -> String {
     out
 }
 
-fn gemini_post_headers(api_key: &str) -> Vec<(String, String)> {
+pub(crate) fn gemini_post_headers(api_key: &str) -> Vec<(String, String)> {
     vec![
         ("x-goog-api-key".to_string(), api_key.to_string()),
         ("content-type".to_string(), "application/json".to_string()),
@@ -583,25 +602,26 @@ impl IntentReader for GeminiReader {
             .and_then(|u| u.get("cachedContentTokenCount"))
             .and_then(Value::as_i64);
         let setting_names: Vec<&str> = r.settings.iter().map(|(name, _)| name.as_str()).collect();
-        tracing::info!(
-            model = MODEL,
-            seconds = round_decimals(started.elapsed().as_secs_f64(), 1),
-            add = r.add.len(),
-            change = r.change.len(),
-            reset = r.reset.len(),
-            reset_all = r.reset_all,
-            dropped,
-            show_basket = r.show_basket,
-            clear_basket = r.clear_basket,
-            now = r.now,
-            address = !r.address.is_empty(),
-            settings = ?setting_names,
-            tokens_in,
-            tokens_out,
-            tokens_thought,
-            tokens_cached,
-            "message read",
-        );
+        logs::with_fields(&[("settings", json!(setting_names))], || {
+            tracing::info!(
+                model = MODEL,
+                seconds = round_decimals(started.elapsed().as_secs_f64(), 1),
+                add = r.add.len(),
+                change = r.change.len(),
+                reset = r.reset.len(),
+                reset_all = r.reset_all,
+                dropped,
+                show_basket = r.show_basket,
+                clear_basket = r.clear_basket,
+                now = r.now,
+                address = !r.address.is_empty(),
+                tokens_in,
+                tokens_out,
+                tokens_thought,
+                tokens_cached,
+                "message read",
+            );
+        });
         Ok(r)
     }
 }

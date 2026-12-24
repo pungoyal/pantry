@@ -30,7 +30,7 @@ use crate::orders;
 use crate::shop::{
     Address, LoginFactory, ShopError, ShopFactory, ShopSession, ZeptoFactory, ZeptoLoginFactory,
 };
-use crate::speech::{SpeechError, Transcribe, WhisperTranscriber};
+use crate::speech::{GeminiTranscriber, SpeechError, Transcribe};
 use crate::store;
 use crate::telegram::{Button, Telegram, TelegramApi, TelegramError, strikethrough};
 
@@ -389,9 +389,9 @@ impl BotDeps {
             )),
             shop: Arc::new(ZeptoFactory::new(http.clone())),
             login: Arc::new(ZeptoLoginFactory::new(http.clone())),
-            transcribe: Arc::new(WhisperTranscriber::new(
-                cfg.whisper_model.clone(),
-                cfg.whisper_dir.clone(),
+            transcribe: Arc::new(GeminiTranscriber::with_http(
+                cfg.gemini_api_key.clone(),
+                http.clone(),
             )),
             read: Arc::new(GeminiReader::with_http(
                 cfg.gemini_api_key.clone(),
@@ -453,7 +453,7 @@ impl From<TelegramError> for JobError {
 impl From<SpeechError> for JobError {
     fn from(err: SpeechError) -> Self {
         Self::Other {
-            kind: "SpeechError".to_string(),
+            kind: err.kind().to_string(),
             detail: err.to_string(),
         }
     }
@@ -828,10 +828,6 @@ impl BotInner {
 
         self.resume();
 
-        {
-            let me = Arc::clone(self);
-            thread::spawn(move || me.load_whisper());
-        }
         self.start_worker();
         {
             let me = Arc::clone(self);
@@ -881,21 +877,6 @@ impl BotInner {
 
         if let Some(id) = sig_id {
             signal_hook::low_level::unregister(id);
-        }
-    }
-
-    fn load_whisper(&self) {
-        let started = Instant::now();
-        match self.deps.transcribe.load() {
-            Ok(()) => {
-                tracing::info!(
-                    seconds = round1(started.elapsed().as_secs_f64()),
-                    "whisper loaded"
-                );
-            }
-            Err(e) => {
-                tracing::error!(error = %e, "whisper not loaded");
-            }
         }
     }
 
@@ -2876,15 +2857,21 @@ impl BotInner {
             return Ok(());
         }
 
-        tracing::info!(
-            result = out.result(),
-            items = out.lines.len(),
-            unavailable = ?out.unavailable,
-            item_total = out.item_total,
-            total = out.total,
-            cod = out.cod,
-            problems = ?out.problems,
-            "order finished"
+        logs::with_fields(
+            &[
+                ("unavailable", json!(out.unavailable)),
+                ("problems", json!(out.problems)),
+            ],
+            || {
+                tracing::info!(
+                    result = out.result(),
+                    items = out.lines.len(),
+                    item_total = out.item_total,
+                    total = out.total,
+                    cod = out.cod,
+                    "order finished"
+                );
+            },
         );
 
         let mut detail_lines = out.lines.clone();
