@@ -8,19 +8,16 @@ and every element with class "bot" quotes the bot, line by line, as its code wor
 out of date fails the build, so the site can't say what the bot no longer does.
 """
 
-import ast
-import contextlib
 import html
 import re
 import shutil
 import sys
-from datetime import timedelta
 from html.parser import HTMLParser
 from pathlib import Path
 
 SITE = Path(__file__).parent
 OUT = SITE / "_site"
-CODE = SITE.parent / "src" / "pantry"
+CODE = SITE.parent / "src"
 URL = "https://www.vaari.dev/pantry/"
 BOT = "pantry_butler_bot"
 ASSETS = ("style.css", "favicon.svg", "og.png")
@@ -152,31 +149,241 @@ def guide_page(n: int, content: str) -> str:
     return shell(f"{title} · Pantry guide", summary, body, "../", f"guide/{page}.html")
 
 
-def constants(module: str) -> dict:
-    """A module's top-level constants: literals, and timedelta(...) of literals."""
-    found = {}
-    for node in ast.parse((CODE / f"{module}.py").read_text()).body:
-        if not isinstance(node, ast.Assign):
+_CFG_TEST_RE = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
+_ESCAPES = {"n": "\n", "r": "\r", "t": "\t", "\\": "\\", '"': '"', "'": "'", "0": "\0"}
+
+
+def _read_rust_string(src: str, pos: int) -> tuple[str, int]:
+    """Reads a quoted Rust string starting at `pos` (pointing at `"`)."""
+    i, n, buf = pos + 1, len(src), []
+    while i < n:
+        ch = src[i]
+        if ch == '"':
+            return "".join(buf), i + 1
+        if ch == "\\" and i + 1 < n:
+            nxt = src[i + 1]
+            if nxt in ("\n", "\r"):
+                i += 2
+                while i < n and src[i] in (" ", "\t", "\n", "\r"):
+                    i += 1
+                continue
+            if nxt in _ESCAPES:
+                buf.append(_ESCAPES[nxt])
+                i += 2
+                continue
+            if nxt == "x" and i + 3 < n:
+                try:
+                    buf.append(chr(int(src[i + 2 : i + 4], 16)))
+                    i += 4
+                    continue
+                except ValueError:
+                    pass
+            if nxt == "u" and i + 2 < n and src[i + 2] == "{":
+                close = src.find("}", i + 3)
+                if close != -1:
+                    try:
+                        buf.append(chr(int(src[i + 3 : close].replace("_", ""), 16)))
+                        i = close + 1
+                        continue
+                    except ValueError:
+                        pass
+            buf.append(nxt)
+            i += 2
+        else:
+            buf.append(ch)
+            i += 1
+    return "".join(buf), n
+
+
+def _read_rust_raw_string(src: str, pos: int) -> tuple[str, int] | None:
+    """Reads a Rust raw string (`r"..."`, `r#"..."#`, ...) starting at `r`."""
+    n = len(src)
+    k = pos + 1
+    while k < n and src[k] == "#":
+        k += 1
+    if k >= n or src[k] != '"':
+        return None
+    end_delim = '"' + "#" * (k - pos - 1)
+    end = src.find(end_delim, k + 1)
+    if end == -1:
+        return src[k + 1 :], n
+    return src[k + 1 : end], end + len(end_delim)
+
+
+def _rust_tokens(src: str, *, skip_tests: bool = True):
+    """Yields `(kind, value)` tokens from Rust source, skipping comments, char/byte literals, and `#[cfg(test)]`."""
+    i, n = 0, len(src)
+    skip_item = False
+    skip_depth = 0
+    while i < n:
+        ch = src[i]
+        if ch.isspace():
+            i += 1
             continue
-        for target, value in _pairs(node.targets[0], node.value):
-            if isinstance(value, ast.Call) and getattr(value.func, "id", "") == "timedelta":
-                found[target] = timedelta(**{k.arg: ast.literal_eval(k.value) for k in value.keywords})
-            elif isinstance(value, ast.Dict) and target == "SETTINGS":  # command: (setting, parse, example)
-                found[target] = {
-                    ast.literal_eval(k): ast.literal_eval(v.elts[2])
-                    for k, v in zip(value.keys, value.values, strict=True)
-                }
+        if ch == "/" and i + 1 < n and src[i + 1] == "/":
+            nl = src.find("\n", i + 2)
+            i = n if nl == -1 else nl + 1
+            continue
+        if ch == "/" and i + 1 < n and src[i + 1] == "*":
+            depth, i = 1, i + 2
+            while i < n and depth > 0:
+                if src[i : i + 2] == "/*":
+                    depth += 1
+                    i += 2
+                elif src[i : i + 2] == "*/":
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+            continue
+        if skip_tests and not skip_item and ch == "#":
+            m = _CFG_TEST_RE.match(src, i)
+            if m:
+                skip_item, skip_depth = True, 0
+                i = m.end()
+                continue
+        if ch == "'":
+            if i + 1 < n and src[i + 1] == "\\":
+                i += 2
+                while i < n and src[i] != "'":
+                    i += 1
+                i += 1
+            elif i + 2 < n and src[i + 2] == "'":
+                i += 3
             else:
-                with contextlib.suppress(ValueError):
-                    found[target] = ast.literal_eval(value)
+                i += 1
+            continue
+        if ch in ("b", "c") and i + 1 < n:
+            if src[i + 1] == '"':
+                _, i = _read_rust_string(src, i + 1)
+                continue
+            if src[i + 1] == "r":
+                raw = _read_rust_raw_string(src, i + 1)
+                if raw is not None:
+                    _, i = raw
+                    continue
+        if ch == "r":
+            raw = _read_rust_raw_string(src, i)
+            if raw is not None:
+                value, i = raw
+                if not skip_item:
+                    yield ("str", value)
+                continue
+        if ch == '"':
+            value, i = _read_rust_string(src, i)
+            if not skip_item:
+                yield ("str", value)
+            continue
+        if skip_item:
+            if ch == "{":
+                skip_depth += 1
+            elif ch == "}":
+                skip_depth -= 1
+                if skip_depth == 0:
+                    skip_item = False
+            elif ch == ";" and skip_depth == 0:
+                skip_item = False
+            i += 1
+            continue
+        if ch.isalpha() or ch == "_":
+            j = i + 1
+            while j < n and (src[j].isalnum() or src[j] == "_"):
+                j += 1
+            yield ("ident", src[i:j])
+            i = j
+            continue
+        if ch.isdigit():
+            j = i + 1
+            while j < n and (src[j].isdigit() or src[j] == "_"):
+                j += 1
+            if j + 1 < n and src[j] == "." and src[j + 1].isdigit():
+                j += 1
+                while j < n and (src[j].isdigit() or src[j] == "_"):
+                    j += 1
+            yield ("num", src[i:j])
+            i = j
+            continue
+        yield ("punct", ch)
+        i += 1
+
+
+def _parse_const_value(tokens: list[tuple[str, str]]):
+    if len(tokens) == 1:
+        kind, val = tokens[0]
+        if kind == "str":
+            return val
+        if kind == "ident" and val in ("true", "false"):
+            return val == "true"
+        if kind == "num":
+            clean = val.replace("_", "")
+            return float(clean) if "." in clean else int(clean)
+    if (
+        len(tokens) >= 3
+        and all(t[0] == "num" or t == ("punct", "*") for t in tokens)
+        and tokens[0][0] == "num"
+        and tokens[-1][0] == "num"
+    ):
+        acc: int | float = 1
+        for kind, val in tokens:
+            if kind == "num":
+                clean = val.replace("_", "")
+                acc *= float(clean) if "." in clean else int(clean)
+        return acc
+    if len(tokens) >= 3 and tokens[:2] == [("punct", "&"), ("punct", "[")] and tokens[-1] == ("punct", "]"):
+        pairs: dict[str, str] = {}
+        i, inner = 0, tokens[2:-1]
+        while i < len(inner):
+            if (
+                i + 4 < len(inner)
+                and inner[i] == ("punct", "(")
+                and inner[i + 1][0] == "str"
+                and inner[i + 2] == ("punct", ",")
+                and inner[i + 3][0] == "str"
+                and inner[i + 4] == ("punct", ")")
+            ):
+                pairs[inner[i + 1][1]] = inner[i + 3][1]
+                i += 5
+                if i < len(inner) and inner[i] == ("punct", ","):
+                    i += 1
+            else:
+                return None
+        return pairs
+    return None
+
+
+def constants(module: str) -> dict:
+    """A module's top-level Rust `const` literals and `&[(&str, &str)]` tables."""
+    found = {}
+    tokens = list(_rust_tokens((CODE / f"{module}.rs").read_text()))
+    i, n, depth = 0, len(tokens), 0
+    while i < n:
+        tok = tokens[i]
+        if tok == ("punct", "{"):
+            depth += 1
+        elif tok == ("punct", "}"):
+            depth = max(0, depth - 1)
+        elif depth == 0 and tok == ("ident", "const") and i + 2 < n and tokens[i + 1][0] == "ident":
+            name = tokens[i + 1][1]
+            j = i + 2
+            while j < n and tokens[j] != ("punct", "=") and tokens[j] != ("punct", ";"):
+                j += 1
+            if j < n and tokens[j] == ("punct", "="):
+                k, nested = j + 1, 0
+                while k < n:
+                    if tokens[k][0] == "punct" and tokens[k][1] in "([{":
+                        nested += 1
+                    elif tokens[k][0] == "punct" and tokens[k][1] in ")]}":
+                        nested = max(0, nested - 1)
+                    elif nested == 0 and tokens[k] == ("punct", ";"):
+                        break
+                    k += 1
+                value = _parse_const_value(tokens[j + 1 : k])
+                if value is not None:
+                    found[name] = value
+                i = k + 1
+                continue
+        i += 1
     return found
-
-
-def _pairs(target: ast.expr, value: ast.expr):
-    if isinstance(target, ast.Tuple) and isinstance(value, ast.Tuple):
-        yield from ((t.id, v) for t, v in zip(target.elts, value.elts, strict=True))
-    elif isinstance(target, ast.Name):
-        yield target.id, value
 
 
 def _minutes(seconds: float) -> str:
@@ -190,7 +397,7 @@ def _rupees(value: float) -> str:
 def facts() -> dict[str, str]:
     bot, accounts, fill_, intent = (constants(m) for m in ("bot", "accounts", "fill", "intent"))
     commands = {f"/{c}": d for c, d in bot["COMMANDS"].items()} | {
-        f"{c} {example}": "Change a setting (owner only)" for c, example in bot["SETTINGS"].items()
+        f"{c} {example}": "Change a setting (owner only)" for c, example in bot["SETTINGS_SPEC"].items()
     }
     rows = "".join(f"<tr><td><b>{html.escape(c)}</b></td><td>{html.escape(d)}</td></tr>" for c, d in commands.items())
     said = re.findall(r'^"(.+)" -> (?!nothing)', intent["PROMPT"], re.M)
@@ -198,40 +405,82 @@ def facts() -> dict[str, str]:
         "BOT": f"https://t.me/{BOT}",
         "HANDLE": f"@{BOT}",
         "ICON": TELEGRAM_ICON,
-        "hold": _minutes(bot["HOLD"]),
-        "pick_wait": _minutes(bot["PICK_WAIT"]),
-        "code_wait": _minutes(bot["OTP_WAIT"]),
+        "hold": _minutes(bot["HOLD_SECS"]),
+        "pick_wait": _minutes(bot["PICK_WAIT_SECS"]),
+        "code_wait": _minutes(bot["OTP_WAIT_SECS"]),
         "cards": str(bot["CARDS"]),
-        "min_order": _rupees(accounts["DEFAULTS"]["min_order"]),
-        "daily_cap": _rupees(accounts["DEFAULTS"]["daily_cap"]),
-        "invite_valid": f"{accounts['INVITE_VALID'] / timedelta(hours=1):g} hours",
+        "min_order": _rupees(accounts["DEFAULT_MIN_ORDER"]),
+        "daily_cap": _rupees(accounts["DEFAULT_DAILY_CAP"]),
+        "invite_valid": f"{accounts['INVITE_VALID_HOURS']:g} hours",
         "max_packs": str(fill_["MAX_PACKS"]),
         "commands": f"<table><thead><tr><th>Send</th><th>What it does</th></tr></thead><tbody>{rows}</tbody></table>",
         "phrases": '<ul class="phrases">' + "".join(f"<li>“{html.escape(s)}”</li>" for s in said) + "</ul>",
     }
 
 
-def templates() -> list[re.Pattern]:
-    """Each line of every string in the bot's code, its {fields} matching anything; not lines of fields alone."""
-    lines = []
-    for path in CODE.glob("*.py"):
-        for node in ast.walk(ast.parse(path.read_text())):
-            if isinstance(node, ast.Constant) and isinstance(node.value, str):
-                parts = [node.value]
-            elif isinstance(node, ast.JoinedStr):
-                parts = [v.value if isinstance(v, ast.Constant) else None for v in node.values]
+def _format_parts(text: str) -> list[str | None]:
+    """Splits a Rust string on `{...}` format placeholders, unescaping `{{` and `}}`."""
+    parts: list[str | None] = []
+    buf: list[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "{":
+            if i + 1 < n and text[i + 1] == "{":
+                buf.append("{")
+                i += 2
             else:
-                continue
-            line, said = "", ""
-            for part in parts:
-                for n, piece in enumerate([None] if part is None else part.split("\n")):
+                close = text.find("}", i + 1)
+                if close != -1 and "\n" not in text[i + 1 : close]:
+                    if buf:
+                        parts.append("".join(buf))
+                        buf = []
+                    parts.append(None)
+                    i = close + 1
+                else:
+                    buf.append(ch)
+                    i += 1
+        elif ch == "}" and i + 1 < n and text[i + 1] == "}":
+            buf.append("}")
+            i += 2
+        else:
+            buf.append(ch)
+            i += 1
+    if buf:
+        parts.append("".join(buf))
+    return parts
+
+
+def templates_from_source(src: str) -> set[str]:
+    """Regex patterns for each line of every Rust string literal in `src`."""
+    patterns: set[str] = set()
+    for kind, value in _rust_tokens(src):
+        if kind != "str":
+            continue
+        line, said, has_placeholder = "", "", False
+        for part in _format_parts(value):
+            if part is None:
+                line += ".+?"
+                has_placeholder = True
+            else:
+                for n, piece in enumerate(part.split("\n")):
                     if n:
-                        lines.append((line, said))
-                        line, said = "", ""
-                    line += ".+?" if piece is None else re.escape(_plain(piece))
-                    said += piece or ""
-            lines.append((line, said))
-    return [re.compile(line) for line in {line for line, said in lines if said.strip()}]
+                        if said.strip() and (not has_placeholder or len(said) >= 2):
+                            patterns.add(line)
+                        line, said, has_placeholder = "", "", False
+                    line += re.escape(_plain(piece))
+                    said += piece
+        if said.strip() and (not has_placeholder or len(said) >= 2):
+            patterns.add(line)
+    return patterns
+
+
+def templates() -> list[re.Pattern]:
+    """Each line of every string in the bot's Rust code, its {fields} matching anything."""
+    patterns: set[str] = set()
+    for path in sorted(CODE.glob("*.rs")):
+        patterns |= templates_from_source(path.read_text())
+    return [re.compile(line) for line in patterns]
 
 
 def _plain(text: str) -> str:
