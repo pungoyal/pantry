@@ -24,7 +24,7 @@ use pantry::shop::{
 };
 use pantry::speech::{SpeechError, Transcribe};
 use pantry::store;
-use pantry::telegram::{Button, TelegramApi, TelegramError};
+use pantry::telegram::{Button, PrefetchedPhoto, TelegramApi, TelegramError};
 
 const ADMIN: i64 = 1;
 const NEW: i64 = 42;
@@ -118,6 +118,10 @@ struct FakeTelegramState {
     send_hook: Option<SendHook>,
     updates_fn: Option<UpdatesFn>,
     download_path: Option<PathBuf>,
+    prefetched: HashMap<String, PrefetchedPhoto>,
+    prefetch_batches: Vec<Vec<String>>,
+    photo_url_calls: Vec<(i64, String, String)>,
+    photo_bytes_calls: Vec<(i64, PrefetchedPhoto, String)>,
 }
 
 struct FakeTelegram {
@@ -138,9 +142,33 @@ impl FakeTelegram {
                 send_hook: None,
                 updates_fn: None,
                 download_path: None,
+                prefetched: HashMap::new(),
+                prefetch_batches: Vec::new(),
+                photo_url_calls: Vec::new(),
+                photo_bytes_calls: Vec::new(),
             }),
             cvar: Condvar::new(),
         }
+    }
+
+    fn set_prefetched(&self, url: impl Into<String>, photo: PrefetchedPhoto) {
+        self.state
+            .lock()
+            .unwrap()
+            .prefetched
+            .insert(url.into(), photo);
+    }
+
+    fn prefetch_batches(&self) -> Vec<Vec<String>> {
+        self.state.lock().unwrap().prefetch_batches.clone()
+    }
+
+    fn photo_url_calls(&self) -> Vec<(i64, String, String)> {
+        self.state.lock().unwrap().photo_url_calls.clone()
+    }
+
+    fn photo_bytes_calls(&self) -> Vec<(i64, PrefetchedPhoto, String)> {
+        self.state.lock().unwrap().photo_bytes_calls.clone()
     }
 
     fn sent(&self) -> Vec<SentMessage> {
@@ -278,11 +306,41 @@ impl TelegramApi for FakeTelegram {
     fn send_photo(
         &self,
         chat_id: i64,
-        _url: &str,
+        url: &str,
         caption: &str,
         buttons: &[Button],
         entities: Option<&[Value]>,
     ) -> Result<i64, TelegramError> {
+        self.state.lock().unwrap().photo_url_calls.push((
+            chat_id,
+            url.to_string(),
+            caption.to_string(),
+        ));
+        self.send(chat_id, caption, Some(buttons), None, entities)
+    }
+
+    fn prefetch_photos(&self, urls: &[&str]) -> Vec<Option<PrefetchedPhoto>> {
+        let mut st = self.state.lock().unwrap();
+        st.prefetch_batches
+            .push(urls.iter().map(|u| (*u).to_string()).collect());
+        urls.iter()
+            .map(|u| st.prefetched.get(*u).cloned())
+            .collect()
+    }
+
+    fn send_photo_bytes(
+        &self,
+        chat_id: i64,
+        photo: &PrefetchedPhoto,
+        caption: &str,
+        buttons: &[Button],
+        entities: Option<&[Value]>,
+    ) -> Result<i64, TelegramError> {
+        self.state.lock().unwrap().photo_bytes_calls.push((
+            chat_id,
+            photo.clone(),
+            caption.to_string(),
+        ));
         self.send(chat_id, caption, Some(buttons), None, entities)
     }
 
@@ -3839,4 +3897,84 @@ fn setup_cancel_cleans_up_reply_channel_and_temp_file() {
         NEW,
     );
     assert!(!h.cfg.data_dir.join(format!(".login-{NEW}.json")).exists());
+}
+
+#[test]
+fn send_ask_uses_prefetched_photo_bytes_and_falls_back_to_url() {
+    let h = Harness::new();
+    let _hh = h.connect_shop();
+
+    let url1 = "https://cdn.zeptonow.com/milk-1.webp";
+    let url2 = "https://cdn.zeptonow.com/milk-2.jpg";
+    let photo1 = PrefetchedPhoto {
+        bytes: b"prefetched-webp".to_vec(),
+        content_type: "image/webp".to_string(),
+        filename: "photo.webp".to_string(),
+    };
+    h.tg.set_prefetched(url1, photo1.clone());
+
+    h.shop.state.lock().unwrap().search_fn = Some(Box::new(move |_, _| {
+        vec![
+            Product {
+                name: "Prefetched Curd".to_string(),
+                size: "400 g".to_string(),
+                url: "https://shop.example/curd/1".to_string(),
+                price: "₹45".to_string(),
+                image: url1.to_string(),
+                mrp: String::new(),
+                family: "curd1".to_string(),
+            },
+            Product {
+                name: "Fallback Curd".to_string(),
+                size: "400 g".to_string(),
+                url: "https://shop.example/curd/2".to_string(),
+                price: "₹50".to_string(),
+                image: url2.to_string(),
+                mrp: String::new(),
+                family: "curd2".to_string(),
+            },
+            Product {
+                name: "No Photo Curd".to_string(),
+                size: "400 g".to_string(),
+                url: "https://shop.example/curd/3".to_string(),
+                price: "₹55".to_string(),
+                image: String::new(),
+                mrp: String::new(),
+                family: "curd3".to_string(),
+            },
+        ]
+    }));
+
+    h.bot.on_message(&message("curd", NEW));
+    h.said("No Photo Curd", NEW);
+    h.bot.wait_idle();
+
+    assert_eq!(
+        h.tg.prefetch_batches(),
+        vec![vec![url1.to_string(), url2.to_string(), String::new()]]
+    );
+
+    let bytes_calls = h.tg.photo_bytes_calls();
+    assert_eq!(bytes_calls.len(), 1);
+    assert_eq!(bytes_calls[0].0, NEW);
+    assert_eq!(bytes_calls[0].1, photo1);
+    assert!(bytes_calls[0].2.starts_with("Prefetched Curd\n"));
+
+    let url_calls = h.tg.photo_url_calls();
+    assert_eq!(url_calls.len(), 1);
+    assert_eq!(url_calls[0].0, NEW);
+    assert_eq!(url_calls[0].1, url2);
+    assert!(url_calls[0].2.starts_with("Fallback Curd\n"));
+
+    // Card order in chat remains strictly 1, 2, 3 after the header.
+    let card_texts: Vec<String> =
+        h.tg.sent()
+            .into_iter()
+            .filter(|m| m.chat_id == NEW && m.text.contains("Curd"))
+            .map(|m| m.text)
+            .collect();
+    assert_eq!(card_texts.len(), 3);
+    assert!(card_texts[0].starts_with("Prefetched Curd\n"));
+    assert!(card_texts[1].starts_with("Fallback Curd\n"));
+    assert!(card_texts[2].starts_with("No Photo Curd\n"));
 }

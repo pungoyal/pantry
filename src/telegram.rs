@@ -7,14 +7,25 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
-use url::form_urlencoded;
+use url::{Url, form_urlencoded};
 
 use crate::http::{HttpClient, HttpMethod, HttpRequest};
 
 /// Default HTTP timeout for Telegram Bot API calls (seconds).
 pub const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(40);
+/// HTTP timeout for pre-fetching product card images before `sendPhoto`.
+pub const PHOTO_PREFETCH_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum pre-fetched image size (5 MiB) to stay well within container memory limits.
+pub const MAX_PHOTO_BYTES: usize = 5 * 1024 * 1024;
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 const POLL_TIMEOUT_SECS: u64 = 30;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrefetchedPhoto {
+    pub bytes: Vec<u8>,
+    pub content_type: String,
+    pub filename: String,
+}
 
 #[derive(Debug, Clone, thiserror::Error)]
 #[error("{0}")]
@@ -49,6 +60,22 @@ pub trait TelegramApi: Send + Sync {
         buttons: &[Button],
         entities: Option<&[Value]>,
     ) -> Result<i64, TelegramError>;
+
+    fn prefetch_photos(&self, urls: &[&str]) -> Vec<Option<PrefetchedPhoto>> {
+        vec![None; urls.len()]
+    }
+
+    fn send_photo_bytes(
+        &self,
+        chat_id: i64,
+        photo: &PrefetchedPhoto,
+        caption: &str,
+        buttons: &[Button],
+        entities: Option<&[Value]>,
+    ) -> Result<i64, TelegramError> {
+        let _ = photo;
+        self.send(chat_id, caption, Some(buttons), None, entities)
+    }
 
     fn edit_text(&self, chat_id: i64, message_id: i64, text: &str);
 
@@ -100,6 +127,176 @@ impl Telegram {
             text.replace(&self.token, "<redacted>")
         }
     }
+
+    fn post_api(
+        &self,
+        method: &str,
+        http_timeout: Duration,
+        content_type: String,
+        body: Vec<u8>,
+    ) -> Result<Value, TelegramError> {
+        let req = HttpRequest {
+            method: HttpMethod::Post,
+            url: format!("{}/{method}", self.api),
+            headers: vec![("content-type".to_string(), content_type)],
+            body: Some(body),
+            timeout: http_timeout,
+        };
+
+        // Never let the token-bearing URL or transport error detail reach errors or logs.
+        let resp = self
+            .http
+            .send(req)
+            .map_err(|e| TelegramError(format!("{method}: {}", e.kind)))?;
+
+        if !(200..300).contains(&resp.status) {
+            return Err(TelegramError(format!(
+                "{method}: HTTPError {}",
+                resp.status
+            )));
+        }
+
+        let data: Value = serde_json::from_slice(&resp.body)
+            .map_err(|_| TelegramError(format!("{method}: JSONDecodeError")))?;
+
+        if data.get("ok").and_then(Value::as_bool) != Some(true) {
+            let desc = data
+                .get("description")
+                .and_then(Value::as_str)
+                .map(|s| self.redact(s))
+                .unwrap_or_else(|| "None".to_string());
+            return Err(TelegramError(format!("{method}: {desc}")));
+        }
+
+        Ok(data.get("result").cloned().unwrap_or(Value::Null))
+    }
+
+    fn finish_photo(
+        &self,
+        chat_id: i64,
+        caption: &str,
+        buttons: &[Button],
+        entities: Option<&[Value]>,
+        result: Result<Value, TelegramError>,
+    ) -> Result<i64, TelegramError> {
+        let photo_result = result.and_then(|res| {
+            res.get("message_id")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| TelegramError("sendPhoto: missing message_id".to_string()))
+        });
+        match photo_result {
+            Ok(id) => Ok(id),
+            Err(e) => {
+                tracing::info!(to_chat_id = chat_id, error = %e, "photo not shown");
+                self.send(chat_id, caption, Some(buttons), None, entities)
+            }
+        }
+    }
+
+    fn fetch_photo(&self, url: &Url) -> Option<PrefetchedPhoto> {
+        let req = HttpRequest {
+            method: HttpMethod::Get,
+            url: url.as_str().to_string(),
+            headers: Vec::new(),
+            body: None,
+            timeout: PHOTO_PREFETCH_TIMEOUT,
+        };
+        let resp = self.http.send_limited(req, MAX_PHOTO_BYTES).ok()?;
+        if resp.status != 200 || resp.body.is_empty() || resp.body.len() > MAX_PHOTO_BYTES {
+            return None;
+        }
+        let (content_type, ext) =
+            photo_content_type_and_ext(resp.header("content-type"), url.path())?;
+        Some(PrefetchedPhoto {
+            bytes: resp.body,
+            content_type: content_type.to_string(),
+            filename: format!("photo.{ext}"),
+        })
+    }
+}
+
+fn parse_https_url(raw: &str) -> Option<Url> {
+    let parsed = Url::parse(raw).ok()?;
+    (parsed.scheme() == "https" && parsed.host_str().is_some()).then_some(parsed)
+}
+
+fn photo_content_type_and_ext(
+    header_ct: Option<&str>,
+    url_path: &str,
+) -> Option<(&'static str, &'static str)> {
+    if let Some(raw) = header_ct {
+        let mime = raw
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        match mime.as_str() {
+            "image/jpeg" | "image/jpg" => return Some(("image/jpeg", "jpg")),
+            "image/png" => return Some(("image/png", "png")),
+            "image/webp" => return Some(("image/webp", "webp")),
+            "image/gif" => return Some(("image/gif", "gif")),
+            "" | "application/octet-stream" | "binary/octet-stream" => {}
+            _ => return None,
+        }
+    }
+    let ext = Path::new(url_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    Some(match ext.as_deref() {
+        Some("jpg" | "jpeg") => ("image/jpeg", "jpg"),
+        Some("png") => ("image/png", "png"),
+        Some("webp") => ("image/webp", "webp"),
+        Some("gif") => ("image/gif", "gif"),
+        _ => ("image/jpeg", "jpg"),
+    })
+}
+
+fn sanitize_header_token(value: &str, fallback: &str) -> String {
+    let clean: String = value
+        .chars()
+        .filter(|c| !matches!(c, '\r' | '\n' | '"'))
+        .collect();
+    if clean.is_empty() {
+        fallback.to_string()
+    } else {
+        clean
+    }
+}
+
+fn encode_multipart(
+    boundary: &str,
+    fields: &[(&str, String)],
+    file_field: &str,
+    photo: &PrefetchedPhoto,
+) -> Vec<u8> {
+    let mut body = Vec::with_capacity(photo.bytes.len() + 512);
+    for (name, value) in fields {
+        body.extend_from_slice(b"--");
+        body.extend_from_slice(boundary.as_bytes());
+        body.extend_from_slice(b"\r\nContent-Disposition: form-data; name=\"");
+        body.extend_from_slice(name.as_bytes());
+        body.extend_from_slice(b"\"\r\n\r\n");
+        body.extend_from_slice(value.as_bytes());
+        body.extend_from_slice(b"\r\n");
+    }
+    let filename = sanitize_header_token(&photo.filename, "photo.jpg");
+    let content_type = sanitize_header_token(&photo.content_type, "image/jpeg");
+    body.extend_from_slice(b"--");
+    body.extend_from_slice(boundary.as_bytes());
+    body.extend_from_slice(b"\r\nContent-Disposition: form-data; name=\"");
+    body.extend_from_slice(file_field.as_bytes());
+    body.extend_from_slice(b"\"; filename=\"");
+    body.extend_from_slice(filename.as_bytes());
+    body.extend_from_slice(b"\"\r\nContent-Type: ");
+    body.extend_from_slice(content_type.as_bytes());
+    body.extend_from_slice(b"\r\n\r\n");
+    body.extend_from_slice(&photo.bytes);
+    body.extend_from_slice(b"\r\n--");
+    body.extend_from_slice(boundary.as_bytes());
+    body.extend_from_slice(b"--\r\n");
+    body
 }
 
 fn encode_form_params(params: &Value) -> Vec<u8> {
@@ -145,43 +342,12 @@ impl TelegramApi for Telegram {
         params: Value,
     ) -> Result<Value, TelegramError> {
         let body = encode_form_params(&params);
-        let req = HttpRequest {
-            method: HttpMethod::Post,
-            url: format!("{}/{method}", self.api),
-            headers: vec![(
-                "content-type".to_string(),
-                "application/x-www-form-urlencoded".to_string(),
-            )],
-            body: Some(body),
-            timeout: http_timeout,
-        };
-
-        // Never let the token-bearing URL or transport error detail reach errors or logs.
-        let resp = self
-            .http
-            .send(req)
-            .map_err(|e| TelegramError(format!("{method}: {}", e.kind)))?;
-
-        if !(200..300).contains(&resp.status) {
-            return Err(TelegramError(format!(
-                "{method}: HTTPError {}",
-                resp.status
-            )));
-        }
-
-        let data: Value = serde_json::from_slice(&resp.body)
-            .map_err(|_| TelegramError(format!("{method}: JSONDecodeError")))?;
-
-        if data.get("ok").and_then(Value::as_bool) != Some(true) {
-            let desc = data
-                .get("description")
-                .and_then(Value::as_str)
-                .map(|s| self.redact(s))
-                .unwrap_or_else(|| "None".to_string());
-            return Err(TelegramError(format!("{method}: {desc}")));
-        }
-
-        Ok(data.get("result").cloned().unwrap_or(Value::Null))
+        self.post_api(
+            method,
+            http_timeout,
+            "application/x-www-form-urlencoded".to_string(),
+            body,
+        )
     }
 
     fn send(
@@ -236,21 +402,61 @@ impl TelegramApi for Telegram {
             params.insert("caption_entities".to_string(), Value::Array(ents.to_vec()));
         }
 
-        let photo_result = self
-            .call("sendPhoto", DEFAULT_HTTP_TIMEOUT, Value::Object(params))
-            .and_then(|res| {
-                res.get("message_id")
-                    .and_then(Value::as_i64)
-                    .ok_or_else(|| TelegramError("sendPhoto: missing message_id".to_string()))
-            });
+        let res = self.call("sendPhoto", DEFAULT_HTTP_TIMEOUT, Value::Object(params));
+        self.finish_photo(chat_id, caption, buttons, entities, res)
+    }
 
-        match photo_result {
-            Ok(id) => Ok(id),
-            Err(e) => {
-                tracing::info!(to_chat_id = chat_id, error = %e, "photo not shown");
-                self.send(chat_id, caption, Some(buttons), None, entities)
-            }
+    fn prefetch_photos(&self, urls: &[&str]) -> Vec<Option<PrefetchedPhoto>> {
+        if urls.is_empty() {
+            return Vec::new();
         }
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = urls
+                .iter()
+                .map(|url| {
+                    let parsed = parse_https_url(url)?;
+                    Some(scope.spawn(move || self.fetch_photo(&parsed)))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.and_then(|h| h.join().ok().flatten()))
+                .collect()
+        })
+    }
+
+    fn send_photo_bytes(
+        &self,
+        chat_id: i64,
+        photo: &PrefetchedPhoto,
+        caption: &str,
+        buttons: &[Button],
+        entities: Option<&[Value]>,
+    ) -> Result<i64, TelegramError> {
+        let mut fields = vec![
+            ("chat_id", chat_id.to_string()),
+            ("caption", caption.to_string()),
+        ];
+        if let Some(rm) = keyboard(Some(buttons))
+            && let Ok(encoded) = serde_json::to_string(&rm)
+        {
+            fields.push(("reply_markup", encoded));
+        }
+        if let Some(ents) = entities
+            && let Ok(encoded) = serde_json::to_string(&Value::Array(ents.to_vec()))
+        {
+            fields.push(("caption_entities", encoded));
+        }
+
+        let boundary = format!("pantry-{}", hex::encode(rand::random::<[u8; 16]>()));
+        let body = encode_multipart(&boundary, &fields, "photo", photo);
+        let res = self.post_api(
+            "sendPhoto",
+            DEFAULT_HTTP_TIMEOUT,
+            format!("multipart/form-data; boundary={boundary}"),
+            body,
+        );
+        self.finish_photo(chat_id, caption, buttons, entities, res)
     }
 
     fn edit_text(&self, chat_id: i64, message_id: i64, text: &str) {
