@@ -47,11 +47,7 @@ impl Ledger {
     }
 
     fn read(&self) -> Map<String, Value> {
-        let mut merged = empty_map();
-        for (k, v) in store::read_map(&self.path) {
-            merged.insert(k, v);
-        }
-        merged
+        store::read_map_or(&self.path, empty_map())
     }
 
     fn edit<R>(&self, f: impl FnOnce(&mut Map<String, Value>) -> R) -> R {

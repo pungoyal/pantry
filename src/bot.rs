@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 
 use chrono::{Local, NaiveDateTime};
 use indexmap::IndexMap;
@@ -20,7 +20,7 @@ use crate::catalog::{
     strip_quantity,
 };
 use crate::config::Config;
-use crate::fmt::{capitalize_first, fmt_g};
+use crate::fmt::{capitalize_first, fmt_g, now_epoch_secs, round_decimals};
 use crate::http::UreqHttpClient;
 use crate::intent::{
     GeminiDecider, GeminiReader, IntentDecider, IntentError, IntentReader, Request,
@@ -108,15 +108,8 @@ pub fn order_now(hh: &Household) -> Vec<Button> {
     vec![("🛒 Order now".to_string(), format!("now:{}", hh.id))]
 }
 
-fn now_epoch_secs() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs_f64()
-}
-
 fn round1(secs: f64) -> f64 {
-    (secs * 10.0).round() / 10.0
+    round_decimals(secs, 1)
 }
 
 fn parse_rupees(text: &str) -> Result<f64, ()> {
@@ -175,6 +168,18 @@ fn touch_heartbeat(path: &Path) {
     {
         let _ = file.set_modified(SystemTime::now());
     }
+}
+
+fn cb_chat_and_msg_id(cb: &Value) -> (Option<i64>, Option<i64>) {
+    let msg = cb.get("message");
+    let chat_id = msg
+        .and_then(|m| m.get("chat"))
+        .and_then(|c| c.get("id"))
+        .and_then(Value::as_i64);
+    let msg_id = msg
+        .and_then(|m| m.get("message_id"))
+        .and_then(Value::as_i64);
+    (chat_id, msg_id)
 }
 
 fn user_first_name(user: Option<&Map<String, Value>>) -> &str {
@@ -708,7 +713,10 @@ impl BotInner {
     fn new(cfg: Config, deps: BotDeps) -> Self {
         let accounts = Accounts::new(&cfg.data_dir, cfg.admin_id);
         let saved_path = cfg.data_dir.join("bot.json");
-        let saved = store::read_map(&saved_path);
+        let saved = store::try_read_map(&saved_path).unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "saved bot state unreadable");
+            Map::new()
+        });
         let bot_id = cfg
             .telegram_token
             .split(':')
@@ -1111,32 +1119,43 @@ impl BotInner {
 
     fn daily_loop(&self) {
         let hour = self.cfg.health_hour.min(23);
-        loop {
-            let now = Local::now().naive_local();
-            let today_run = now
+        let next_after = |now: NaiveDateTime| {
+            let today = now
                 .date()
                 .and_hms_opt(hour, 0, 0)
                 .expect("valid health check hour");
-            let next_run = if today_run > now {
-                today_run
+            if today > now {
+                today
             } else {
-                today_run + chrono::Duration::days(1)
-            };
-            let wait_ms = (next_run - now).num_milliseconds().max(0) as u64;
-            let (lock, cvar) = &self.stop_cvar;
-            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            let (guard, _) = cvar
-                .wait_timeout_while(guard, Duration::from_millis(wait_ms), |stopped| {
-                    !*stopped && !self.stopping.load(Ordering::SeqCst)
-                })
-                .unwrap_or_else(|e| e.into_inner());
-            if *guard || self.stopping.load(Ordering::SeqCst) {
-                return;
+                today + chrono::Duration::days(1)
             }
-            drop(guard);
+        };
+        let mut next_run = next_after(Local::now().naive_local());
+        loop {
+            loop {
+                let now = Local::now().naive_local();
+                let Ok(wait) = (next_run - now).to_std() else {
+                    break;
+                };
+                if wait.is_zero() {
+                    break;
+                }
+                let (lock, cvar) = &self.stop_cvar;
+                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let (guard, _) = cvar
+                    .wait_timeout_while(guard, wait, |stopped| {
+                        !*stopped && !self.stopping.load(Ordering::SeqCst)
+                    })
+                    .unwrap_or_else(|e| e.into_inner());
+                if *guard || self.stopping.load(Ordering::SeqCst) {
+                    return;
+                }
+            }
             self.queue(Job::Health {
                 admin_id: self.cfg.admin_id,
             });
+            let anchor = Local::now().naive_local().max(next_run);
+            next_run = next_after(anchor);
         }
     }
 
@@ -1406,14 +1425,7 @@ impl BotInner {
             Some((k, a)) => (k, a),
             None => (data, ""),
         };
-        let msg = cb.get("message");
-        let msg_chat_id = msg
-            .and_then(|m| m.get("chat"))
-            .and_then(|c| c.get("id"))
-            .and_then(Value::as_i64);
-        let msg_id = msg
-            .and_then(|m| m.get("message_id"))
-            .and_then(Value::as_i64);
+        let (msg_chat_id, msg_id) = cb_chat_and_msg_id(cb);
 
         logs::bind_context("user_id", uid);
         if let Some(cid) = msg_chat_id {
@@ -1515,15 +1527,7 @@ impl BotInner {
                 .answer(cb_id, Some("That order is for another shop account."));
             return;
         }
-        let msg = cb.get("message");
-        let chat_id = msg
-            .and_then(|m| m.get("chat"))
-            .and_then(|c| c.get("id"))
-            .and_then(Value::as_i64);
-        let message_id = msg
-            .and_then(|m| m.get("message_id"))
-            .and_then(Value::as_i64);
-        let (Some(chat_id), Some(message_id)) = (chat_id, message_id) else {
+        let (Some(chat_id), Some(message_id)) = cb_chat_and_msg_id(cb) else {
             self.deps.tg.answer(
                 cb_id,
                 Some("That button is out of date; /basket shows what's waiting."),
@@ -1899,13 +1903,10 @@ impl BotInner {
             found = searched
                 .into_iter()
                 .map(|(name, qty, cs)| {
-                    let ranked = if cs.is_empty() {
-                        Vec::new()
-                    } else {
+                    let ranked =
                         self.deps
                             .decide
-                            .rank_picks(&name, &qty, &cs, cs.len(), Some(CARDS))
-                    };
+                            .rank_picks(&name, &qty, &cs, cs.len(), Some(CARDS));
                     (name, qty, ranked)
                 })
                 .collect();
@@ -2334,121 +2335,125 @@ impl BotInner {
         let mut follow_check: Option<Check> = None;
         let mut settled_picking: Option<Picking> = None;
         let mut resolved: Option<(i64, String, String, Vec<Option<i64>>)> = None;
+        let mut ignored = false;
         {
             let mut st = self.lock_state();
-            let Some(picking) = st.picking.get_mut(pid) else {
-                tracing::info!(reason = "stale or already answered", "pick ignored");
-                return;
-            };
-            if picking.household != hh.id {
-                tracing::info!(reason = "stale or already answered", "pick ignored");
-                return;
-            }
-            let chat_id = picking.chat_id;
-            if !checking && let Some(page_str) = choice.strip_prefix('p') {
-                let Ok(page) = page_str.parse::<usize>() else {
-                    return;
-                };
-                let Some(ask) = picking.asks.get_mut(&n) else {
-                    tracing::info!(reason = "stale or already answered", "pick ignored");
-                    return;
-                };
-                if page * CARDS >= ask.choices.len() {
-                    return;
-                }
-                let old_ids = std::mem::take(&mut ask.ids);
-                let ask_snapshot = ask.clone();
-                picking.started = now_epoch_secs();
-                page_turn = Some((chat_id, ask_snapshot, page, old_ids));
-            } else {
-                let (name, result, ids) = if checking {
-                    let Some(c) = picking.checks.shift_remove(&n) else {
-                        tracing::info!(reason = "stale or already answered", "pick ignored");
+            if let Some(picking) = st.picking.get_mut(pid).filter(|p| p.household == hh.id) {
+                let chat_id = picking.chat_id;
+                if !checking && let Some(page_str) = choice.strip_prefix('p') {
+                    let Ok(page) = page_str.parse::<usize>() else {
                         return;
                     };
-                    let qty = match choice {
-                        "a" => Some(c.asked.clone()),
-                        "u" => Some(c.usual.clone()),
-                        _ => None,
-                    };
-                    let result = match &qty {
-                        None => "✖ skipped".to_string(),
-                        Some(q) => format!("✔ {}", shown(q)),
-                    };
-                    if let Some(q) = qty {
-                        if c.change {
-                            picking.changed.push((c.item.clone(), q));
-                        } else {
-                            picking.picked.push((c.item.clone(), q));
+                    if let Some(ask) = picking.asks.get_mut(&n) {
+                        if page * CARDS >= ask.choices.len() {
+                            return;
                         }
+                        let old_ids = std::mem::take(&mut ask.ids);
+                        let ask_snapshot = ask.clone();
+                        picking.started = now_epoch_secs();
+                        page_turn = Some((chat_id, ask_snapshot, page, old_ids));
+                    } else {
+                        ignored = true;
                     }
-                    (c.item, result, c.ids)
                 } else {
-                    let Some(ask) = picking.asks.shift_remove(&n) else {
-                        tracing::info!(reason = "stale or already answered", "pick ignored");
-                        return;
-                    };
-                    let mut result = if ask.qty.is_zero() {
-                        "✖ cancelled".to_string()
-                    } else {
-                        "✖ skipped".to_string()
-                    };
-                    if choice != "x" {
-                        let (i_str, size_str) = match choice.split_once('.') {
-                            Some((i, s)) => (i, Some(s)),
-                            None => (choice, None),
-                        };
-                        if let Ok(i) = i_str.parse::<usize>()
-                            && let Some(picked) = ask.choices.get(i)
-                        {
-                            let pack = match size_str {
-                                Some(s) => s
-                                    .parse::<usize>()
-                                    .ok()
-                                    .and_then(|si| picked.sizes.get(si))
-                                    .cloned(),
-                                None => orders::usual_pack(picked, &ask.qty),
+                    let outcome = if checking {
+                        picking.checks.shift_remove(&n).map(|c| {
+                            let qty = match choice {
+                                "a" => Some(c.asked.clone()),
+                                "u" => Some(c.usual.clone()),
+                                _ => None,
                             };
-                            let key = hh.catalog().learn(&ask.spoken, picked, pack.as_ref());
-                            result = match (size_str, &pack) {
-                                (Some(_), Some(p)) => format!("✔ {} {}", picked.name, p.size),
-                                _ => format!("✔ {}", picked.name),
+                            let result = match &qty {
+                                None => "✖ skipped".to_string(),
+                                Some(q) => format!("✔ {}", shown(q)),
                             };
-                            if ask.qty.is_zero() {
-                                result.push_str(" (saved)");
-                            } else if let Some(usual) = orders::unusual(hh, &key, &ask.qty) {
-                                let check = Check {
-                                    item: key,
-                                    asked: ask.qty,
-                                    usual,
-                                    change: false,
-                                    ids: Vec::new(),
-                                };
-                                picking.checks.insert(n, check.clone());
-                                follow_check = Some(check);
-                            } else {
-                                picking.picked.push((key, ask.qty));
+                            if let Some(q) = qty {
+                                if c.change {
+                                    picking.changed.push((c.item.clone(), q));
+                                } else {
+                                    picking.picked.push((c.item.clone(), q));
+                                }
                             }
-                        }
-                    }
-                    (ask.spoken, result, ask.ids)
-                };
-                let remaining = picking.asks.len() + picking.checks.len();
-                let done = remaining == 0;
-                tracing::info!(
-                    remaining = remaining,
-                    "{}",
-                    if choice != "x" {
-                        "item picked"
+                            (c.item, result, c.ids)
+                        })
                     } else {
-                        "item skipped"
+                        picking.asks.shift_remove(&n).map(|ask| {
+                            let mut result = if ask.qty.is_zero() {
+                                "✖ cancelled".to_string()
+                            } else {
+                                "✖ skipped".to_string()
+                            };
+                            if choice != "x" {
+                                let (i_str, size_str) = match choice.split_once('.') {
+                                    Some((i, s)) => (i, Some(s)),
+                                    None => (choice, None),
+                                };
+                                if let Ok(i) = i_str.parse::<usize>()
+                                    && let Some(picked) = ask.choices.get(i)
+                                {
+                                    let pack = match size_str {
+                                        Some(s) => s
+                                            .parse::<usize>()
+                                            .ok()
+                                            .and_then(|si| picked.sizes.get(si))
+                                            .cloned(),
+                                        None => orders::usual_pack(picked, &ask.qty),
+                                    };
+                                    let key =
+                                        hh.catalog().learn(&ask.spoken, picked, pack.as_ref());
+                                    result = match (size_str, &pack) {
+                                        (Some(_), Some(p)) => {
+                                            format!("✔ {} {}", picked.name, p.size)
+                                        }
+                                        _ => format!("✔ {}", picked.name),
+                                    };
+                                    if ask.qty.is_zero() {
+                                        result.push_str(" (saved)");
+                                    } else if let Some(usual) = orders::unusual(hh, &key, &ask.qty)
+                                    {
+                                        let check = Check {
+                                            item: key,
+                                            asked: ask.qty,
+                                            usual,
+                                            change: false,
+                                            ids: Vec::new(),
+                                        };
+                                        picking.checks.insert(n, check.clone());
+                                        follow_check = Some(check);
+                                    } else {
+                                        picking.picked.push((key, ask.qty));
+                                    }
+                                }
+                            }
+                            (ask.spoken, result, ask.ids)
+                        })
+                    };
+                    if let Some((name, result, ids)) = outcome {
+                        let remaining = picking.asks.len() + picking.checks.len();
+                        tracing::info!(
+                            remaining = remaining,
+                            "{}",
+                            if choice != "x" {
+                                "item picked"
+                            } else {
+                                "item skipped"
+                            }
+                        );
+                        if remaining == 0 {
+                            settled_picking = st.picking.shift_remove(pid);
+                        }
+                        resolved = Some((chat_id, name, result, ids));
+                    } else {
+                        ignored = true;
                     }
-                );
-                if done {
-                    settled_picking = st.picking.shift_remove(pid);
                 }
-                resolved = Some((chat_id, name, result, ids));
+            } else {
+                ignored = true;
             }
+        }
+        if ignored {
+            tracing::info!(reason = "stale or already answered", "pick ignored");
+            return;
         }
 
         if let Some((chat_id, ask, page, old_ids)) = page_turn {
@@ -2593,12 +2598,13 @@ impl BotInner {
                 buttons.push(("🔄 Reset all".to_string(), format!("reset_all:{}", hh.id)));
             }
             let text = format!("Saved products (tap to reset):\n{}{hint}", lines.join("\n"));
-            let buttons_opt = if buttons.is_empty() {
-                None
-            } else {
-                Some(buttons.as_slice())
-            };
-            self.say(chat_id, &text, buttons_opt, None, None);
+            self.say(
+                chat_id,
+                &text,
+                (!buttons.is_empty()).then_some(buttons.as_slice()),
+                None,
+                None,
+            );
             return Ok(());
         }
         if normalize(arg) == "all" {
@@ -2662,13 +2668,10 @@ impl BotInner {
                 };
                 let mut asks = Vec::new();
                 for (k, cs) in searched {
-                    let ranked = if cs.is_empty() {
-                        Vec::new()
-                    } else {
+                    let ranked =
                         self.deps
                             .decide
-                            .rank_picks(&k, &Qty::Packs(0), &cs, cs.len(), Some(CARDS))
-                    };
+                            .rank_picks(&k, &Qty::Packs(0), &cs, cs.len(), Some(CARDS));
                     if !ranked.is_empty() {
                         asks.push(Ask {
                             spoken: k,
@@ -2712,7 +2715,6 @@ impl BotInner {
     fn hold(self: &Arc<Self>, chat_id: i64, hh: &Household, duration: Duration) {
         let until =
             Local::now().naive_local() + chrono::Duration::from_std(duration).unwrap_or_default();
-        hh.ledger().set_hold(Some((chat_id, until)));
         let token = self.alloc_token();
         let cancelled = Arc::new((Mutex::new(false), Condvar::new()));
         let handle = HoldHandle {
@@ -2724,6 +2726,7 @@ impl BotInner {
             if let Some(old) = st.holds.insert(hh.id.clone(), handle) {
                 old.cancel();
             }
+            hh.ledger().set_hold(Some((chat_id, until)));
         }
         let me = Arc::clone(self);
         let household_id = hh.id.clone();
@@ -2757,12 +2760,13 @@ impl BotInner {
             if !matches {
                 return false;
             }
-            st.holds.remove(&hh.id)
+            let removed = st.holds.remove(&hh.id);
+            hh.ledger().set_hold(None);
+            removed
         };
         if let Some(handle) = current {
             handle.cancel();
         }
-        hh.ledger().set_hold(None);
         true
     }
 
@@ -2877,7 +2881,7 @@ impl BotInner {
             items = out.lines.len(),
             unavailable = ?out.unavailable,
             item_total = out.item_total,
-            total = ?out.total,
+            total = out.total,
             cod = out.cod,
             problems = ?out.problems,
             "order finished"
@@ -3122,15 +3126,10 @@ impl BotInner {
         } else {
             Vec::new()
         };
-        let buttons_opt = if buttons.is_empty() {
-            None
-        } else {
-            Some(buttons.as_slice())
-        };
         self.say(
             chat_id,
             &format!("Ordering with this account: {names}\n/invite adds someone."),
-            buttons_opt,
+            (!buttons.is_empty()).then_some(buttons.as_slice()),
             None,
             None,
         );
@@ -3209,7 +3208,11 @@ impl BotInner {
     }
 
     fn change(&self, chat_id: i64, hh: &Household, command: &str, arg: &str) {
-        let cleaned = arg.trim_start_matches('₹').replace(',', "").to_lowercase();
+        let cleaned = arg
+            .trim()
+            .trim_start_matches('₹')
+            .replace(',', "")
+            .to_lowercase();
         let parsed = match command {
             "/limit" => parse_rupees(&cleaned)
                 .map(|v| {

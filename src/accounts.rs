@@ -52,24 +52,50 @@ fn is_live(invite: &Value) -> bool {
         .is_some_and(|exp| exp > Local::now().naive_local())
 }
 
+fn user_household<'a>(data: &'a Map<String, Value>, uid_key: &str) -> Option<&'a str> {
+    data.get("users")?
+        .as_object()?
+        .get(uid_key)?
+        .get("household")?
+        .as_str()
+}
+
+fn user_mut<'a>(
+    data: &'a mut Map<String, Value>,
+    uid_key: &str,
+) -> Option<&'a mut Map<String, Value>> {
+    data.get_mut("users")?
+        .as_object_mut()?
+        .get_mut(uid_key)?
+        .as_object_mut()
+}
+
+fn household_owner(data: &Map<String, Value>, hid: &str) -> Option<i64> {
+    data.get("households")?
+        .as_object()?
+        .get(hid)?
+        .get("owner")?
+        .as_i64()
+}
+
+fn household_mut<'a>(
+    data: &'a mut Map<String, Value>,
+    hid: &str,
+) -> Option<&'a mut Map<String, Value>> {
+    data.get_mut("households")?
+        .as_object_mut()?
+        .get_mut(hid)?
+        .as_object_mut()
+}
+
 /// An owner hands over to another member, without their shop login; the last one out deletes it all.
 fn leave_inner(root: &Path, data: &mut Map<String, Value>, uid: i64) {
     let uid_key = uid.to_string();
-    let hid = data
-        .get("users")
-        .and_then(Value::as_object)
-        .and_then(|u| u.get(&uid_key))
-        .and_then(|u| u.get("household"))
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let Some(hid) = hid else { return };
+    let Some(hid) = user_household(data, &uid_key).map(str::to_string) else {
+        return;
+    };
 
-    if let Some(user) = data
-        .get_mut("users")
-        .and_then(Value::as_object_mut)
-        .and_then(|u| u.get_mut(&uid_key))
-        .and_then(Value::as_object_mut)
-    {
+    if let Some(user) = user_mut(data, &uid_key) {
         user.insert("household".to_string(), Value::Null);
     }
 
@@ -90,20 +116,8 @@ fn leave_inner(root: &Path, data: &mut Map<String, Value>, uid: i64) {
             invs.retain(|_, i| i.get("household").and_then(Value::as_str) != Some(hid.as_str()));
         }
         let _ = fs::remove_dir_all(root.join(&hid));
-    } else if data
-        .get("households")
-        .and_then(Value::as_object)
-        .and_then(|hhs| hhs.get(&hid))
-        .and_then(|h| h.get("owner"))
-        .and_then(Value::as_i64)
-        == Some(uid)
-    {
-        if let Some(hh) = data
-            .get_mut("households")
-            .and_then(Value::as_object_mut)
-            .and_then(|hhs| hhs.get_mut(&hid))
-            .and_then(Value::as_object_mut)
-        {
+    } else if household_owner(data, &hid) == Some(uid) {
+        if let Some(hh) = household_mut(data, &hid) {
             hh.insert("owner".to_string(), json!(others[0]));
         }
         let _ = fs::remove_file(root.join(&hid).join("session.json"));
@@ -164,11 +178,7 @@ impl Accounts {
     }
 
     fn read(&self) -> Map<String, Value> {
-        let mut merged = empty_map();
-        for (k, v) in store::read_map(&self.path) {
-            merged.insert(k, v);
-        }
-        merged
+        store::read_map_or(&self.path, empty_map())
     }
 
     fn edit<R>(&self, f: impl FnOnce(&mut Map<String, Value>) -> R) -> R {
@@ -233,12 +243,7 @@ impl Accounts {
 
     pub fn household_of(&self, uid: i64) -> Option<Household> {
         let data = self.read();
-        let hid = data
-            .get("users")
-            .and_then(Value::as_object)
-            .and_then(|u| u.get(&uid.to_string()))
-            .and_then(|u| u.get("household"))
-            .and_then(Value::as_str);
+        let hid = user_household(&data, &uid.to_string());
         self.household_from(&data, hid)
     }
 
@@ -316,26 +321,16 @@ impl Accounts {
                     .map(str::to_string)
             };
 
-            let owns_existing = existing_hid.as_deref().is_some_and(|hid| {
-                data.get("households")
-                    .and_then(Value::as_object)
-                    .and_then(|hhs| hhs.get(hid))
-                    .and_then(|h| h.get("owner"))
-                    .and_then(Value::as_i64)
-                    == Some(uid)
-            });
+            let owns_existing = existing_hid
+                .as_deref()
+                .is_some_and(|hid| household_owner(data, hid) == Some(uid));
 
             let hid = if owns_existing {
                 existing_hid.unwrap()
             } else {
                 leave_inner(&self.root, data, uid);
                 let new_hid = hex::encode(rand::random::<[u8; 4]>());
-                if let Some(user) = data
-                    .get_mut("users")
-                    .and_then(Value::as_object_mut)
-                    .and_then(|u| u.get_mut(&uid_key))
-                    .and_then(Value::as_object_mut)
-                {
+                if let Some(user) = user_mut(data, &uid_key) {
                     user.insert("household".to_string(), Value::String(new_hid.clone()));
                 }
                 if let Some(hhs) = data.get_mut("households").and_then(Value::as_object_mut) {
@@ -344,12 +339,7 @@ impl Accounts {
                 new_hid
             };
 
-            if let Some(hh) = data
-                .get_mut("households")
-                .and_then(Value::as_object_mut)
-                .and_then(|hhs| hhs.get_mut(&hid))
-                .and_then(Value::as_object_mut)
-            {
+            if let Some(hh) = household_mut(data, &hid) {
                 hh.insert(
                     "address_id".to_string(),
                     Value::String(address_id.to_string()),
@@ -398,12 +388,7 @@ impl Accounts {
             return Err(format!("not settings: {bad:?}"));
         }
         self.edit(|data| {
-            if let Some(hh) = data
-                .get_mut("households")
-                .and_then(Value::as_object_mut)
-                .and_then(|hhs| hhs.get_mut(hid))
-                .and_then(Value::as_object_mut)
-            {
+            if let Some(hh) = household_mut(data, hid) {
                 for (k, v) in settings {
                     hh.insert(k.clone(), v.clone());
                 }
@@ -466,14 +451,7 @@ impl Accounts {
             if !exists {
                 return None;
             }
-            let already = data
-                .get("users")
-                .and_then(Value::as_object)
-                .and_then(|u| u.get(&uid_key))
-                .and_then(|u| u.get("household"))
-                .and_then(Value::as_str)
-                == Some(hid.as_str());
-            if already {
+            if user_household(data, &uid_key) == Some(hid.as_str()) {
                 return self.household_from(data, Some(&hid));
             }
             leave_inner(&self.root, data, uid);
@@ -487,14 +465,7 @@ impl Accounts {
     pub fn leave(&self, uid: i64, hid: &str) {
         let uid_key = uid.to_string();
         self.edit(|data| {
-            let matches = data
-                .get("users")
-                .and_then(Value::as_object)
-                .and_then(|u| u.get(&uid_key))
-                .and_then(|u| u.get("household"))
-                .and_then(Value::as_str)
-                == Some(hid);
-            if matches {
+            if user_household(data, &uid_key) == Some(hid) {
                 leave_inner(&self.root, data, uid);
             }
         });

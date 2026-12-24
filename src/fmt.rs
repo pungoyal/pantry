@@ -1,4 +1,6 @@
-//! Formatting and numeric helpers (`:g`, paise, median, naive ISO datetimes).
+//! Formatting, numeric, and time helpers (`:g`, paise, median, rounding, ISO datetimes).
+
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::NaiveDateTime;
 
@@ -70,6 +72,18 @@ pub fn parse_naive_datetime(s: &str) -> Option<NaiveDateTime> {
     NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f")
         .or_else(|_| NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f"))
         .ok()
+}
+
+pub fn now_epoch_secs() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64()
+}
+
+pub fn round_decimals(value: f64, places: i32) -> f64 {
+    let factor = 10_f64.powi(places);
+    (value * factor).round() / factor
 }
 
 /// Median of a non-empty slice, matching Python's `statistics.median`.

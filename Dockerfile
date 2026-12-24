@@ -28,7 +28,7 @@ FROM debian:trixie-slim
 
 # uid 1001 owns the existing /data volume
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    tini ca-certificates tzdata ffmpeg libgomp1 \
+    tini ca-certificates tzdata ffmpeg \
  && rm -rf /var/lib/apt/lists/* \
  && useradd --uid 1001 --create-home bot \
  && mkdir -p /data && chown bot:bot /data
@@ -38,6 +38,12 @@ ENV DATA_DIR=/data WHISPER_MODEL=${WHISPER_MODEL} WHISPER_DIR=/opt/whisper
 
 COPY --from=builder --link /opt/whisper /opt/whisper
 COPY --from=builder --link /build/target/release/pantry /usr/local/bin/pantry
+
+# Verify ffmpeg + Whisper + Silero VAD work end-to-end in the runtime image.
+RUN ffmpeg -nostdin -hide_banner -loglevel error -f lavfi -i anullsrc=r=16000:cl=mono -t 1 -c:a pcm_s16le /tmp/silence.wav \
+ && out="$(pantry transcribe /tmp/silence.wav)" \
+ && test -z "$out" \
+ && rm -f /tmp/silence.wav
 
 ARG REVISION=dev
 LABEL org.opencontainers.image.source=https://github.com/pungoyal/pantry org.opencontainers.image.revision=$REVISION

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use pantry::speech::{
     PROMPT_PREFIX, SpeechError, SpeechModel, Transcribe, WhisperTranscriber, build_prompt,
-    decode_f32le, trim_silence,
+    decode_f32le, splice_segments, trim_silence,
 };
 
 struct FakeModel {
@@ -119,6 +119,19 @@ fn trim_silence_drops_leading_and_trailing_silence_and_handles_all_silence() {
     assert!(trimmed.len() < samples.len());
     // Active region plus 300ms padding on each side should be retained.
     assert!(trimmed.iter().any(|&s| (s - 0.2).abs() < f32::EPSILON));
+}
+
+#[test]
+fn splice_segments_extracts_and_deduplicates_overlapping_centisecond_ranges() {
+    let samples: Vec<f32> = (0..1600).map(|i| i as f32).collect(); // 100 ms (10 cs) at 16 kHz
+    assert!(splice_segments(&samples, &[]).is_empty());
+    // 1..3 cs = [160..480), overlapping 2..5 cs = [480..800), plus 8..20 cs clamped to [1280..1600).
+    let spliced = splice_segments(&samples, &[(1.0, 3.0), (2.0, 5.0), (8.0, 20.0), (4.0, 4.0)]);
+    assert_eq!(spliced.len(), (800 - 160) + (1600 - 1280));
+    assert_eq!(spliced[0], 160.0);
+    assert_eq!(spliced[639], 799.0);
+    assert_eq!(spliced[640], 1280.0);
+    assert_eq!(*spliced.last().unwrap(), 1599.0);
 }
 
 #[test]

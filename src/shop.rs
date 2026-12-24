@@ -6,7 +6,7 @@ use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 use url::{Url, form_urlencoded};
 
 use crate::catalog::{Product, normalize};
-use crate::fmt::{fmt_g, rupees_from_paise};
+use crate::fmt::{fmt_g, now_epoch_secs, rupees_from_paise};
 use crate::http::{HttpClient, HttpMethod, HttpRequest, HttpResponse};
 use crate::store;
 
@@ -151,13 +151,6 @@ pub trait ShopSession: Send {
 
 pub trait ShopFactory: Send + Sync {
     fn open(&self, login_file: &Path) -> Result<Box<dyn ShopSession>, ShopError>;
-}
-
-fn now_epoch_secs() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs_f64()
 }
 
 fn random_urlsafe(nbytes: usize) -> String {
@@ -842,6 +835,26 @@ impl ZeptoSession {
     }
 }
 
+fn parse_address(obj: &Value, id_fallback: &str) -> Address {
+    Address {
+        id: obj
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or(id_fallback)
+            .to_string(),
+        label: obj
+            .get("label")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        line: obj
+            .get("addressLine")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+    }
+}
+
 impl ShopSession for ZeptoSession {
     fn addresses(&mut self) -> Result<Vec<Address>, ShopError> {
         let reply = self
@@ -852,26 +865,7 @@ impl ShopSession for ZeptoSession {
             .and_then(Value::as_array)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        Ok(found
-            .iter()
-            .map(|a| Address {
-                id: a
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-                label: a
-                    .get("label")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-                line: a
-                    .get("addressLine")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-            })
-            .collect())
+        Ok(found.iter().map(|a| parse_address(a, "")).collect())
     }
 
     fn deliver_to(&mut self, address_id: &str) -> Result<Address, ShopError> {
@@ -888,24 +882,12 @@ impl ShopSession for ZeptoSession {
         let got = a.get("address").filter(|v| v.is_object());
         let ok = a.get("success").is_some_and(is_truthy)
             && got.and_then(|g| g.get("id")).and_then(Value::as_str) == Some(address_id);
-        if !ok {
+        let Some(got) = got.filter(|_| ok) else {
             return Err(ShopError::new(
                 "the shop would not deliver to the saved address; its owner can /setup again",
             ));
-        }
-        Ok(Address {
-            id: address_id.to_string(),
-            label: got
-                .and_then(|g| g.get("label"))
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            line: got
-                .and_then(|g| g.get("addressLine"))
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-        })
+        };
+        Ok(parse_address(got, address_id))
     }
 
     fn search(&mut self, query: &str, limit: usize) -> Result<Vec<Product>, ShopError> {
@@ -1203,7 +1185,7 @@ impl ShopSession for ZeptoSession {
                 .and_then(Value::as_array)
                 .and_then(|a| a.first());
             if let Some(o) = first
-                && o.get("id").and_then(Value::as_str) == Some(placed_id)
+                && o.get("id").map(value_to_str).as_deref() == Some(placed_id)
             {
                 let status = o.get("formattedStatus").and_then(Value::as_str);
                 let total = o.get("grandTotalAmount").and_then(Value::as_f64);

@@ -9,6 +9,8 @@ pub const PROMPT_PREFIX: &str =
     "Bread aur do anda, ek doodh, teen kela, dhania aur aloo. Grocery items: ";
 
 const MAX_VOCAB_ITEMS: usize = 80;
+const SAMPLE_RATE_HZ: f32 = 16_000.0;
+const SAMPLES_PER_CENTISEC: f32 = SAMPLE_RATE_HZ / 100.0;
 const FRAME_SAMPLES: usize = 480; // 30 ms at 16 kHz
 const SILENCE_RMS_THRESHOLD: f32 = 0.005;
 const SILENCE_PAD_FRAMES: usize = 10; // 300 ms padding around detected speech
@@ -128,16 +130,40 @@ pub fn trim_silence(samples: &[f32]) -> &[f32] {
     &samples[start_sample..end_sample]
 }
 
+/// Extracts and concatenates 16 kHz PCM speech segments from centisecond `(start, end)` ranges.
+pub fn splice_segments(samples: &[f32], ranges: &[(f32, f32)]) -> Vec<f32> {
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    for &(start_cs, end_cs) in ranges {
+        if !start_cs.is_finite() || !end_cs.is_finite() || end_cs <= start_cs {
+            continue;
+        }
+        let start = ((start_cs.max(0.0) * SAMPLES_PER_CENTISEC).round() as usize)
+            .min(samples.len())
+            .max(cursor);
+        let end = ((end_cs.max(0.0) * SAMPLES_PER_CENTISEC).round() as usize).min(samples.len());
+        if start < end {
+            out.extend_from_slice(&samples[start..end]);
+            cursor = end;
+        }
+    }
+    out
+}
+
 #[cfg(feature = "whisper")]
 mod whisper_backend {
+    use std::borrow::Cow;
     use std::path::Path;
-    use std::sync::{Arc, Once};
+    use std::sync::{Arc, Mutex, Once};
 
     use whisper_rs::{
-        FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperVadParams,
+        FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperVadContext,
+        WhisperVadContextParams, WhisperVadParams,
     };
 
-    use super::{ModelLoader, SpeechError, SpeechModel, decode_audio_ffmpeg, trim_silence};
+    use super::{
+        ModelLoader, SpeechError, SpeechModel, decode_audio_ffmpeg, splice_segments, trim_silence,
+    };
 
     const NO_SPEECH_THOLD: f32 = 0.6;
     const VAD_CANDIDATES: &[&str] = &[
@@ -150,7 +176,8 @@ mod whisper_backend {
 
     struct WhisperModel {
         ctx: WhisperContext,
-        vad_model_path: Option<String>,
+        // Run Silero VAD explicitly: whisper.cpp's `whisper_full_with_state` ignores `params.vad`.
+        vad: Option<Mutex<WhisperVadContext>>,
     }
 
     fn find_vad_model(model_path: &Path) -> Option<String> {
@@ -180,10 +207,15 @@ mod whisper_backend {
             prompt: &str,
         ) -> Result<Vec<String>, SpeechError> {
             let samples = decode_audio_ffmpeg(audio)?;
-            let audio_slice = if self.vad_model_path.is_some() {
-                samples.as_slice()
+            let audio_slice: Cow<'_, [f32]> = if let Some(ref vad_lock) = self.vad {
+                let mut vad = vad_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let segments = vad
+                    .segments_from_samples(WhisperVadParams::default(), &samples)
+                    .map_err(|e| SpeechError::Transcribe(e.to_string()))?;
+                let ranges: Vec<(f32, f32)> = segments.map(|s| (s.start, s.end)).collect();
+                Cow::Owned(splice_segments(&samples, &ranges))
             } else {
-                trim_silence(&samples)
+                Cow::Borrowed(trim_silence(&samples))
             };
             if audio_slice.is_empty() {
                 return Ok(Vec::new());
@@ -202,18 +234,12 @@ mod whisper_backend {
             params.set_print_timestamps(false);
             params.set_no_speech_thold(NO_SPEECH_THOLD);
 
-            if let Some(ref vad_path) = self.vad_model_path {
-                params.set_vad_model_path(Some(vad_path));
-                params.enable_vad(true);
-                params.set_vad_params(WhisperVadParams::default());
-            }
-
             let mut state = self
                 .ctx
                 .create_state()
                 .map_err(|e| SpeechError::Transcribe(e.to_string()))?;
             state
-                .full(params, audio_slice)
+                .full(params, &audio_slice)
                 .map_err(|e| SpeechError::Transcribe(e.to_string()))?;
 
             let mut segments = Vec::new();
@@ -240,11 +266,16 @@ mod whisper_backend {
             ctx_params.use_gpu(false);
             let ctx = WhisperContext::new_with_params(model_path, ctx_params)
                 .map_err(|e| SpeechError::Load(e.to_string()))?;
-            let vad_model_path = find_vad_model(model_path);
-            Ok(Arc::new(WhisperModel {
-                ctx,
-                vad_model_path,
-            }) as Arc<dyn SpeechModel>)
+            let vad = match find_vad_model(model_path) {
+                Some(vad_path) => {
+                    let vad_ctx =
+                        WhisperVadContext::new(&vad_path, WhisperVadContextParams::default())
+                            .map_err(|e| SpeechError::Load(e.to_string()))?;
+                    Some(Mutex::new(vad_ctx))
+                }
+                None => None,
+            };
+            Ok(Arc::new(WhisperModel { ctx, vad }) as Arc<dyn SpeechModel>)
         })
     }
 }

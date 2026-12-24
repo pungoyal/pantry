@@ -722,7 +722,7 @@ impl Transcribe for FakeTranscriber {
 struct Harness {
     _dir: TempDir,
     cfg: Config,
-    bot: Bot,
+    bot: Arc<Bot>,
     tg: Arc<FakeTelegram>,
     shop: Arc<FakeShopFactory>,
     read: Arc<FakeReader>,
@@ -766,7 +766,7 @@ impl Harness {
             pick_hold_duration: pick_hold,
             pick_wait_duration: pick_wait,
         };
-        let bot = Bot::with_deps(cfg.clone(), deps);
+        let bot = Arc::new(Bot::with_deps(cfg.clone(), deps));
         bot.start_worker();
         Self {
             _dir: dir,
@@ -1400,16 +1400,14 @@ fn busy_clears_after_a_skipped_job() {
 fn a_pick_while_the_options_are_still_coming_in() {
     let h = Harness::new();
     let hh = h.connect_shop();
-    // Use an Arc to call back into bot.pick when `Which "jam"` is sent.
-    let bot_ptr = &h.bot as *const Bot as usize;
+    let bot_weak = Arc::downgrade(&h.bot);
     let hh_clone = hh.clone();
     h.tg.set_send_hook(Some(Arc::new(move |_chat, text, buttons| {
         if text.starts_with("Which \"jam\"")
             && let Some(btns) = buttons
+            && let Some(bot) = bot_weak.upgrade()
         {
             let pid = btns[0].1.split(':').next().unwrap();
-            // SAFETY: hook is cleared before `h` is dropped and runs synchronously during this test.
-            let bot = unsafe { &*(bot_ptr as *const Bot) };
             bot.pick(&hh_clone, &format!("{pid}:0:0"));
         }
     })));
@@ -1433,14 +1431,13 @@ fn a_pick_while_the_same_items_cards_are_sending() {
     let h = Harness::new();
     let hh = h.connect_shop();
     let hh_clone = hh.clone();
-    let bot_ptr = &h.bot as *const Bot as usize;
+    let bot_weak = Arc::downgrade(&h.bot);
     h.tg.set_send_hook(Some(Arc::new(move |_, text, buttons| {
         if text.starts_with("Eggs 2")
             && let Some(btns) = buttons
+            && let Some(bot) = bot_weak.upgrade()
         {
             let pid = btns[0].1.split(':').next().unwrap();
-            // SAFETY: hook is cleared before `h` is dropped and runs synchronously during this test.
-            let bot = unsafe { &*(bot_ptr as *const Bot) };
             bot.pick(&hh_clone, &format!("{pid}:0:0"));
         }
     })));
@@ -1504,11 +1501,10 @@ fn a_stop_lets_the_running_job_finish_and_keeps_the_offset() {
 
     let r_upd = Arc::clone(&running);
     let g_upd = Arc::clone(&go);
-    let bot_ptr = &h.bot as *const Bot as usize;
+    let bot_weak = Arc::downgrade(&h.bot);
 
     h.tg.set_updates_fn(move |offset| {
-        // SAFETY: runs inside `h.bot.run_without_signals()` while `h.bot` is alive.
-        let bot = unsafe { &*(bot_ptr as *const Bot) };
+        let bot = bot_weak.upgrade().expect("bot alive during run");
         if offset.is_none() {
             let r = Arc::clone(&r_job);
             let g = Arc::clone(&g_job);

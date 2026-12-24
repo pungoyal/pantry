@@ -74,35 +74,51 @@ fn ensure_rustls_ring() {
     });
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct UreqHttpClient;
+#[derive(Debug, Clone)]
+pub struct UreqHttpClient {
+    agent: ureq::Agent,
+}
+
+impl Default for UreqHttpClient {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl UreqHttpClient {
     pub fn new() -> Self {
         ensure_rustls_ring();
-        Self
+        let config = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build();
+        Self {
+            agent: config.into(),
+        }
     }
 }
 
 impl HttpClient for UreqHttpClient {
     fn send(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
-        ensure_rustls_ring();
-        let config = ureq::Agent::config_builder()
-            .timeout_global(Some(req.timeout))
-            .http_status_as_error(false)
-            .build();
-        let agent: ureq::Agent = config.into();
-
         let response = match req.method {
             HttpMethod::Get => {
-                let mut builder = agent.get(&req.url);
+                let mut builder = self
+                    .agent
+                    .get(&req.url)
+                    .config()
+                    .timeout_global(Some(req.timeout))
+                    .build();
                 for (k, v) in &req.headers {
                     builder = builder.header(k.as_str(), v.as_str());
                 }
                 builder.call()
             }
             HttpMethod::Post => {
-                let mut builder = agent.post(&req.url);
+                let mut builder = self
+                    .agent
+                    .post(&req.url)
+                    .config()
+                    .timeout_global(Some(req.timeout))
+                    .build();
                 for (k, v) in &req.headers {
                     builder = builder.header(k.as_str(), v.as_str());
                 }

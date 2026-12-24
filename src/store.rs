@@ -16,16 +16,34 @@ fn lock() -> std::sync::MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Reads a JSON object from `path`, returning an empty map if missing.
-pub fn read_map(path: &Path) -> Map<String, Value> {
+/// Reads a JSON object from `path`, returning an empty map only if the file does not exist.
+/// Malformed JSON or a non-object root returns `InvalidData` rather than silently resetting data.
+pub fn try_read_map(path: &Path) -> io::Result<Map<String, Value>> {
     match fs::read_to_string(path) {
         Ok(raw) => match serde_json::from_str::<Value>(&raw) {
-            Ok(Value::Object(map)) => map,
-            _ => Map::new(),
+            Ok(Value::Object(map)) => Ok(map),
+            Ok(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("expected JSON object in {}", path.display()),
+            )),
+            Err(e) => Err(io::Error::new(io::ErrorKind::InvalidData, e)),
         },
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Map::new(),
-        Err(e) => panic!("failed reading {}: {e}", path.display()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Map::new()),
+        Err(e) => Err(e),
     }
+}
+
+/// Reads a JSON object from `path`, returning an empty map if missing and panicking on corrupt JSON.
+pub fn read_map(path: &Path) -> Map<String, Value> {
+    try_read_map(path).unwrap_or_else(|e| panic!("failed reading {}: {e}", path.display()))
+}
+
+/// Reads a JSON object from `path`, merging `default` keys underneath existing content.
+pub fn read_map_or(path: &Path, mut default: Map<String, Value>) -> Map<String, Value> {
+    for (k, v) in read_map(path) {
+        default.insert(k, v);
+    }
+    default
 }
 
 fn write_unlocked<T: Serialize + ?Sized>(path: &Path, data: &T) -> io::Result<()> {
@@ -67,7 +85,7 @@ pub fn edit_map<R>(
 ) -> io::Result<R> {
     let _guard = lock();
     let mut merged = default;
-    for (k, v) in read_map(path) {
+    for (k, v) in try_read_map(path)? {
         merged.insert(k, v);
     }
     let result = f(&mut merged);
@@ -102,6 +120,23 @@ mod tests {
     fn missing_file_returns_empty_map() {
         let dir = tempfile::tempdir().unwrap();
         assert!(read_map(&dir.path().join("nope.json")).is_empty());
+    }
+
+    #[test]
+    fn corrupt_json_fails_and_is_never_silently_wiped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.json");
+        fs::write(&path, "{not valid json").unwrap();
+
+        let err = try_read_map(&path).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        let err = edit_map(&path, Map::new(), |m| {
+            m.insert("offer".to_string(), json!([1, 2]));
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{not valid json");
     }
 
     #[test]

@@ -8,6 +8,7 @@ use regex::Regex;
 use serde_json::{Map, Value, json};
 
 use crate::catalog::{Choice, Qty, amount, measure, normalize, shown};
+use crate::fmt::round_decimals;
 use crate::http::{HttpClient, HttpMethod, HttpRequest, HttpResponse};
 
 pub const GEMINI_API_BASE: &str = "https://generativelanguage.googleapis.com/v1beta";
@@ -464,9 +465,20 @@ fn extract_candidate_text(candidate: &Value) -> String {
     out
 }
 
-fn round_decimals(value: f64, places: i32) -> f64 {
-    let factor = 10_f64.powi(places);
-    (value * factor).round() / factor
+fn gemini_post_headers(api_key: &str) -> Vec<(String, String)> {
+    vec![
+        ("x-goog-api-key".to_string(), api_key.to_string()),
+        ("content-type".to_string(), "application/json".to_string()),
+        ("accept".to_string(), "application/json".to_string()),
+    ]
+}
+
+fn format_basket(basket: &[String]) -> String {
+    if basket.is_empty() {
+        "empty".to_string()
+    } else {
+        basket.join(", ")
+    }
 }
 
 pub struct GeminiReader {
@@ -498,15 +510,10 @@ impl IntentReader for GeminiReader {
         basket: &[String],
     ) -> Result<Request, IntentError> {
         let started = Instant::now();
-        let basket_line = if basket.is_empty() {
-            "empty".to_string()
-        } else {
-            basket.join(", ")
-        };
         let user_text = format!(
             "Household's words: {}\nBasket: {}\n<message>{}</message>",
             vocabulary.join(", "),
-            basket_line,
+            format_basket(basket),
             text
         );
         let payload = json!({
@@ -531,11 +538,7 @@ impl IntentReader for GeminiReader {
         let req = HttpRequest {
             method: HttpMethod::Post,
             url: format!("{GEMINI_API_BASE}/models/{MODEL}:generateContent"),
-            headers: vec![
-                ("x-goog-api-key".to_string(), self.api_key.clone()),
-                ("content-type".to_string(), "application/json".to_string()),
-                ("accept".to_string(), "application/json".to_string()),
-            ],
+            headers: gemini_post_headers(&self.api_key),
             body: Some(serde_json::to_vec(&payload)?),
             timeout: Duration::from_secs(READER_TIMEOUT_SECS),
         };
@@ -626,11 +629,7 @@ impl GeminiDecider {
         let req = HttpRequest {
             method: HttpMethod::Post,
             url: format!("{GEMINI_API_BASE}/decisions"),
-            headers: vec![
-                ("x-goog-api-key".to_string(), self.api_key.clone()),
-                ("content-type".to_string(), "application/json".to_string()),
-                ("accept".to_string(), "application/json".to_string()),
-            ],
+            headers: gemini_post_headers(&self.api_key),
             body: Some(serde_json::to_vec(&payload)?),
             timeout: Duration::from_secs_f64(DECISION_TIMEOUT_SECS),
         };
@@ -656,13 +655,9 @@ impl IntentDecider for GeminiDecider {
             .map(String::as_str)
             .collect::<Vec<_>>()
             .join(", ");
-        let basket_line = if basket.is_empty() {
-            "empty".to_string()
-        } else {
-            basket.join(", ")
-        };
         let input = format!(
-            "Household items: {vocab_line}\nBasket: {basket_line}\n<message>{text}</message>"
+            "Household items: {vocab_line}\nBasket: {}\n<message>{text}</message>",
+            format_basket(basket)
         );
         let questions = json!({
             "for_bot": {
@@ -887,26 +882,24 @@ impl IntentDecider for GeminiDecider {
         let input = format!("Grocery item asked for: {asked}");
         match self.decide(&input, Value::Object(questions)) {
             Ok(answers) => {
-                let probs: Vec<f64> = (0..candidates.len())
+                let scored: Vec<(usize, f64)> = (0..candidates.len())
                     .filter_map(|i| {
-                        answers
+                        let prob = answers
                             .get(&format!("p{i}"))
                             .and_then(|a| a.get("noul"))
                             .and_then(Value::as_f64)
-                            .filter(|v| v.is_finite())
+                            .filter(|v| v.is_finite())?;
+                        Some((i, prob))
                     })
                     .collect();
-                let matched: Vec<usize> = (0..candidates.len())
-                    .filter(|i| {
-                        answers
-                            .get(&format!("p{i}"))
-                            .and_then(|a| a.get("noul"))
-                            .and_then(Value::as_f64)
-                            .is_some_and(|n| n >= PAST_MATCH_THRESHOLD)
-                    })
+                let matched: Vec<usize> = scored
+                    .iter()
+                    .filter(|(_, prob)| *prob >= PAST_MATCH_THRESHOLD)
+                    .map(|(i, _)| *i)
                     .collect();
-                let top_prob = probs
-                    .into_iter()
+                let top_prob = scored
+                    .iter()
+                    .map(|(_, p)| *p)
                     .reduce(f64::max)
                     .map(|p| round_decimals(p, 3));
                 tracing::info!(
