@@ -1,6 +1,6 @@
 //! Telegram front end: long polling, single FIFO worker thread, hold timers, `/setup`, and graceful drain.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -28,7 +28,8 @@ use crate::intent::{
 use crate::logs::{self, LogContext};
 use crate::orders;
 use crate::shop::{
-    Address, LoginFactory, ShopError, ShopFactory, ShopSession, ZeptoFactory, ZeptoLoginFactory,
+    self, Address, LoginFactory, ShopError, ShopFactory, ShopSession, ZeptoFactory,
+    ZeptoLoginFactory,
 };
 use crate::speech::{GeminiTranscriber, SpeechError, Transcribe};
 use crate::store;
@@ -702,6 +703,7 @@ struct BotState {
     replies: HashMap<i64, SetupReplyEntry>,
     wants_setup: HashMap<i64, String>,
     alerted: HashMap<(i64, String), NaiveDateTime>,
+    reconnected: BTreeMap<String, i64>,
     username: String,
 }
 
@@ -735,8 +737,8 @@ impl BotInner {
             .to_string();
         let now = now_epoch_secs();
         let saved_at = saved.get("at").and_then(Value::as_f64).unwrap_or(0.0);
-        let fresh = (now - saved_at) < KEEP_SECS
-            && saved.get("bot").and_then(Value::as_str) == Some(bot_id.as_str());
+        let same_bot = saved.get("bot").and_then(Value::as_str) == Some(bot_id.as_str());
+        let fresh = (now - saved_at) < KEEP_SECS && same_bot;
         let offset = if fresh {
             saved.get("offset").and_then(Value::as_i64)
         } else {
@@ -756,6 +758,15 @@ impl BotInner {
                 }
             }
         }
+        // Survives past `KEEP_SECS` so quiet periods > 24h don't re-send `RECONNECT` on restart.
+        let mut reconnected = BTreeMap::new();
+        if same_bot && let Some(map) = saved.get("reconnected").and_then(Value::as_object) {
+            for (hid, owner) in map {
+                if let Some(uid) = owner.as_i64() {
+                    reconnected.insert(hid.clone(), uid);
+                }
+            }
+        }
         Self {
             cfg,
             deps,
@@ -772,6 +783,7 @@ impl BotInner {
                 replies: HashMap::new(),
                 wants_setup: HashMap::new(),
                 alerted: HashMap::new(),
+                reconnected,
                 username: String::new(),
             }),
             next_token: AtomicU64::new(1),
@@ -910,6 +922,7 @@ impl BotInner {
             "offset": st.offset,
             "at": now_epoch_secs(),
             "picking": picking,
+            "reconnected": st.reconnected,
         });
         if let Err(e) = store::write(&self.saved, &payload) {
             tracing::error!(error = %e, "bot state not saved");
@@ -917,43 +930,64 @@ impl BotInner {
     }
 
     fn resume(self: &Arc<Self>) {
-        for hh in self.accounts.all() {
-            if hh.address_id.is_empty() {
-                self.alert(hh.owner, RECONNECT, None);
-            }
-            for o in hh.ledger().interrupted() {
-                let total = o.total.unwrap_or(0.0);
-                tracing::warn!(
-                    household_id = %hh.id,
-                    total = total,
-                    at = %o.at,
-                    "interrupted order found"
-                );
-                let text = format!(
-                    "⚠️ An order (₹{}, {}) was interrupted while being placed. Check the shop's app; it was NOT retried.",
-                    fmt_g(total),
-                    o.at
-                );
-                if self.tell(hh.owner, &text).is_some() {
-                    hh.ledger().finish(&o.id, "unknown");
+        let households = self.accounts.all();
+        let active: HashSet<&str> = households.iter().map(|hh| hh.id.as_str()).collect();
+        let mut dirty = {
+            let mut st = self.lock_state();
+            let before = st.reconnected.len();
+            st.reconnected
+                .retain(|hid, _| active.contains(hid.as_str()));
+            st.reconnected.len() != before
+        };
+
+        for hh in households {
+            logs::with_bound("household_id", hh.id.clone(), || {
+                if hh.address_id.is_empty() {
+                    let already =
+                        self.lock_state().reconnected.get(&hh.id).copied() == Some(hh.owner);
+                    if !already {
+                        self.alert(hh.owner, RECONNECT, None);
+                        self.lock_state()
+                            .reconnected
+                            .insert(hh.id.clone(), hh.owner);
+                        dirty = true;
+                    }
+                } else if self.lock_state().reconnected.remove(&hh.id).is_some() {
+                    dirty = true;
                 }
-            }
-            let Some((chat_id, until)) = hh.ledger().hold() else {
-                continue;
-            };
-            let now = Local::now().naive_local();
-            if now - until < chrono::Duration::seconds(STALE_SECS) {
-                let rem_ms = (until - now).num_milliseconds().max(0) as u64;
-                self.hold(chat_id, &hh, Duration::from_millis(rem_ms));
-            } else {
-                hh.ledger().set_hold(None);
-                let text = format!(
-                    "⏸ I was offline, so the order due at {} wasn't placed. {KEPT}",
-                    until.format("%H:%M")
-                );
-                let to = self.chat_for(&hh, chat_id);
-                self.offer_now(to, &hh, &text);
-            }
+                for o in hh.ledger().interrupted() {
+                    let total = o.total.unwrap_or(0.0);
+                    tracing::warn!(total = total, at = %o.at, "interrupted order found");
+                    let text = format!(
+                        "⚠️ An order (₹{}, {}) was interrupted while being placed. Check the shop's app; it was NOT retried.",
+                        fmt_g(total),
+                        o.at
+                    );
+                    if self.tell(hh.owner, &text).is_some() {
+                        hh.ledger().finish(&o.id, "unknown");
+                    }
+                }
+                let Some((chat_id, until)) = hh.ledger().hold() else {
+                    return;
+                };
+                let now = Local::now().naive_local();
+                if now - until < chrono::Duration::seconds(STALE_SECS) {
+                    let rem_ms = (until - now).num_milliseconds().max(0) as u64;
+                    self.hold(chat_id, &hh, Duration::from_millis(rem_ms));
+                } else {
+                    hh.ledger().set_hold(None);
+                    let text = format!(
+                        "⏸ I was offline, so the order due at {} wasn't placed. {KEPT}",
+                        until.format("%H:%M")
+                    );
+                    let to = self.chat_for(&hh, chat_id);
+                    self.offer_now(to, &hh, &text);
+                }
+            });
+        }
+
+        if dirty {
+            self.save();
         }
     }
 
@@ -1153,10 +1187,17 @@ impl BotInner {
     fn health(&self) {
         for hh in self.accounts.all() {
             logs::with_bound("household_id", hh.id.clone(), || {
+                if hh.address_id.is_empty() {
+                    tracing::info!(reason = "not connected", "health check skipped");
+                    return;
+                }
                 match catch_unwind(AssertUnwindSafe(|| {
                     orders::check(&hh, self.deps.shop.as_ref())
                 })) {
                     Ok(Ok(())) => tracing::info!("health check ok"),
+                    Ok(Err(e)) if e.text == shop::NOT_CONNECTED => {
+                        tracing::info!(reason = "not connected", "health check skipped");
+                    }
                     Ok(Err(e)) => {
                         tracing::warn!(error = %e.logged, "health check failed");
                         self.alert(
@@ -3201,7 +3242,13 @@ impl BotInner {
         if chat_id != member {
             self.tell(chat_id, &format!("Removed {}.", self.accounts.name(member)));
         }
-        if let Some(now) = self.accounts.get(&hh.id)
+        let now = self.accounts.get(&hh.id);
+        if now.as_ref().is_none_or(|n| n.owner != hh.owner)
+            && self.lock_state().reconnected.remove(&hh.id).is_some()
+        {
+            self.save();
+        }
+        if let Some(now) = now
             && now.owner != hh.owner
         {
             self.tell(
@@ -3475,6 +3522,9 @@ impl BotInner {
         let hh = self
             .accounts
             .connect(uid, name, &address.id, &address.to_string(), session);
+        if self.lock_state().reconnected.remove(&hh.id).is_some() {
+            self.save();
+        }
         tracing::info!(household_id = %hh.id, "household connected");
         let paid = if hh.place_orders {
             "paid from your wallet or on delivery"

@@ -19,8 +19,9 @@ use pantry::catalog::{Choice, Product, Qty};
 use pantry::config::Config;
 use pantry::intent::{IntentDecider, IntentError, IntentReader, Request};
 use pantry::ledger::Ledger;
+use pantry::logs::{self, LogContext};
 use pantry::shop::{
-    Address, Cart, LoginFactory, Rules, ShopError, ShopFactory, ShopLogin, ShopSession, Stock,
+    self, Address, Cart, LoginFactory, Rules, ShopError, ShopFactory, ShopLogin, ShopSession, Stock,
 };
 use pantry::speech::{SpeechError, Transcribe};
 use pantry::store;
@@ -3977,4 +3978,308 @@ fn send_ask_uses_prefetched_photo_bytes_and_falls_back_to_url() {
     assert!(card_texts[0].starts_with("Prefetched Curd\n"));
     assert!(card_texts[1].starts_with("Fallback Curd\n"));
     assert!(card_texts[2].starts_with("No Photo Curd\n"));
+}
+
+#[derive(Debug, Clone)]
+struct CapturedEvent {
+    level: tracing::Level,
+    message: String,
+    ctx: LogContext,
+}
+
+struct EventCapture(Arc<Mutex<Vec<CapturedEvent>>>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for EventCapture {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        struct MsgVisitor(String);
+        impl tracing::field::Visit for MsgVisitor {
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                if field.name() == "message" {
+                    self.0 = value.to_string();
+                }
+            }
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "message" {
+                    self.0 = format!("{value:?}");
+                }
+            }
+        }
+        let mut visitor = MsgVisitor(String::new());
+        event.record(&mut visitor);
+        self.0.lock().unwrap().push(CapturedEvent {
+            level: *event.metadata().level(),
+            message: visitor.0,
+            ctx: logs::get_context(),
+        });
+    }
+}
+
+fn capture_events(f: impl FnOnce()) -> Vec<CapturedEvent> {
+    use tracing_subscriber::prelude::*;
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::registry().with(EventCapture(Arc::clone(&events)));
+    logs::clear_context();
+    tracing::subscriber::with_default(subscriber, f);
+    logs::clear_context();
+    events.lock().unwrap().clone()
+}
+
+fn ctx_for_household(hid: &str) -> LogContext {
+    logs::clear_context();
+    logs::with_bound("household_id", hid.to_string(), logs::get_context)
+}
+
+#[test]
+fn health_check_skips_unconnected_accounts_and_alerts_expired_ones() {
+    let h = Harness::new();
+    let expired = h.connect_shop();
+
+    let empty_addr_session = h.cfg.data_dir.join("empty-addr.json");
+    fs::write(&empty_addr_session, "{}").unwrap();
+    h.bot.accounts().allow(ADMIN);
+    let empty_addr = h
+        .bot
+        .accounts()
+        .connect(ADMIN, "Admin", "", "", &empty_addr_session);
+
+    let handed_over_session = h.cfg.data_dir.join("handed-over.json");
+    fs::write(&handed_over_session, "{}").unwrap();
+    let other_uid = 99;
+    h.bot.accounts().allow(other_uid);
+    let addr = addr_home();
+    let handed_over = h.bot.accounts().connect(
+        other_uid,
+        "Ravi",
+        &addr.id,
+        &addr.to_string(),
+        &handed_over_session,
+    );
+
+    let opened_files = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
+    let opened_hook = Arc::clone(&opened_files);
+    let expired_state = expired.state_file();
+    let handed_over_state = handed_over.state_file();
+    h.shop.state.lock().unwrap().deliver_hook = Some(Arc::new(move |login_file, _addr_id| {
+        opened_hook.lock().unwrap().push(login_file.to_path_buf());
+        if login_file == expired_state {
+            Err(ShopError::new(shop::LOGIN_EXPIRED))
+        } else if login_file == handed_over_state {
+            Err(ShopError::new(shop::NOT_CONNECTED))
+        } else {
+            panic!("unexpected health check for {login_file:?}");
+        }
+    }));
+
+    let events = capture_events(|| h.bot.health());
+
+    // Household with empty address_id never even opens the shop.
+    let opened = opened_files.lock().unwrap().clone();
+    assert!(!opened.contains(&empty_addr.state_file()));
+    assert!(opened.contains(&handed_over.state_file()));
+    assert!(opened.contains(&expired.state_file()));
+
+    // Both unconnected households log info "health check skipped", no warnings, no DMs.
+    for hid in [&empty_addr.id, &handed_over.id] {
+        let expected_ctx = ctx_for_household(hid);
+        assert!(
+            events.iter().any(|e| {
+                e.level == tracing::Level::INFO
+                    && e.message == "health check skipped"
+                    && e.ctx == expected_ctx
+            }),
+            "expected info skip log for {hid}, got: {events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| e.level == tracing::Level::WARN && e.ctx == expected_ctx),
+            "unexpected warn log for unconnected {hid}: {events:?}"
+        );
+    }
+    assert!(
+        !h.tg
+            .sent()
+            .iter()
+            .any(|m| m.chat_id == ADMIN || m.chat_id == other_uid)
+    );
+
+    // Connected expired account still logs warn and alerts its owner.
+    let expired_ctx = ctx_for_household(&expired.id);
+    assert!(events.iter().any(|e| {
+        e.level == tracing::Level::WARN
+            && e.message == "health check failed"
+            && e.ctx == expired_ctx
+    }));
+    h.sent(
+        "⚠️ Daily check of your shop account failed:",
+        NEW,
+        shop::LOGIN_EXPIRED,
+    );
+}
+
+#[test]
+fn restart_does_not_resend_reconnect_even_after_send_failure_or_stale_state() {
+    let h = Harness::new();
+    let session = h.cfg.data_dir.join("old.json");
+    fs::write(&session, "{}").unwrap();
+    h.bot.accounts().allow(ADMIN);
+    let old = h.bot.accounts().connect(ADMIN, "Admin", "", "", &session);
+
+    // First start fails to deliver RECONNECT (e.g. HTTP 400 chat not found).
+    h.tg.set_fail_send(true);
+    let events = capture_events(|| h.bot.resume());
+    let expected_ctx = ctx_for_household(&old.id);
+    assert!(
+        events.iter().any(|e| {
+            e.level == tracing::Level::WARN
+                && e.message == "telegram send failed"
+                && e.ctx == expected_ctx
+        }),
+        "expected telegram send failed with household_id bound, got: {events:?}"
+    );
+    let saved = store::read_map(h.bot.saved_path());
+    assert_eq!(saved["reconnected"][&old.id], json!(ADMIN));
+
+    // Subsequent restart does not re-send RECONNECT even once Telegram succeeds.
+    h.tg.set_fail_send(false);
+    let r1 = h.restarted();
+    r1.resume();
+    assert!(h.tg.sent().iter().all(|m| m.text != RECONNECT));
+
+    // Quiet period longer than KEEP_SECS (>24h) drops offset but still suppresses RECONNECT.
+    let mut data = store::read_map(h.bot.saved_path());
+    data.insert("offset".to_string(), json!(42));
+    data.insert("at".to_string(), json!(now_epoch() - 2.0 * 86400.0));
+    store::write(h.bot.saved_path(), &Value::Object(data)).unwrap();
+    let r2 = h.restarted();
+    assert_eq!(r2.offset(), None);
+    r2.resume();
+    assert!(h.tg.sent().iter().all(|m| m.text != RECONNECT));
+
+    // A different bot token starts fresh and prompts once.
+    let mut data = store::read_map(h.bot.saved_path());
+    data.insert("bot".to_string(), json!("other-bot"));
+    store::write(h.bot.saved_path(), &Value::Object(data)).unwrap();
+    let r3 = h.restarted();
+    r3.resume();
+    let reconnects: Vec<_> =
+        h.tg.sent()
+            .into_iter()
+            .filter(|m| m.text == RECONNECT)
+            .collect();
+    assert_eq!(reconnects.len(), 1);
+    assert_eq!(reconnects[0].chat_id, ADMIN);
+}
+
+#[test]
+fn reconnect_resets_when_account_connects_changes_owner_or_disappears() {
+    let h = Harness::new();
+    let session = h.cfg.data_dir.join("old.json");
+    fs::write(&session, "{}").unwrap();
+    h.bot.accounts().allow(ADMIN);
+    let old = h.bot.accounts().connect(ADMIN, "Admin", "", "", &session);
+
+    h.bot.resume();
+    assert_eq!(
+        h.tg.sent().iter().filter(|m| m.text == RECONNECT).count(),
+        1
+    );
+
+    // Connecting the household clears the persisted entry so a future disconnect prompts again.
+    h.bot.accounts().update(
+        &old.id,
+        HouseholdUpdate {
+            address_id: Some("addr-home".to_string()),
+            ..Default::default()
+        },
+    );
+    let r1 = h.restarted();
+    r1.resume();
+    assert!(
+        store::read_map(h.bot.saved_path())["reconnected"]
+            .as_object()
+            .unwrap()
+            .get(&old.id)
+            .is_none()
+    );
+
+    h.bot.accounts().update(
+        &old.id,
+        HouseholdUpdate {
+            address_id: Some(String::new()),
+            ..Default::default()
+        },
+    );
+    let r2 = h.restarted();
+    r2.resume();
+    assert_eq!(
+        h.tg.sent().iter().filter(|m| m.text == RECONNECT).count(),
+        2
+    );
+
+    // Owner handover (/leave) clears the old owner's entry so the new owner is prompted once.
+    let code = r2.accounts().invite(&old.id);
+    r2.accounts().join(7, "Ravi", &code);
+    r2.on_message(&message("/leave", ADMIN));
+    h.said("You now own this shop account.", 7);
+    r2.wait_idle();
+    assert!(
+        store::read_map(h.bot.saved_path())["reconnected"]
+            .as_object()
+            .unwrap()
+            .get(&old.id)
+            .is_none()
+    );
+
+    let r3 = h.restarted();
+    r3.resume();
+    let new_owner_reconnects: Vec<_> =
+        h.tg.sent()
+            .into_iter()
+            .filter(|m| m.chat_id == 7 && m.text == RECONNECT)
+            .collect();
+    assert_eq!(new_owner_reconnects.len(), 1);
+    assert_eq!(
+        store::read_map(h.bot.saved_path())["reconnected"][&old.id],
+        json!(7)
+    );
+
+    // Subsequent restart does not re-send to the new owner.
+    let r4 = h.restarted();
+    r4.resume();
+    assert_eq!(
+        h.tg.sent()
+            .iter()
+            .filter(|m| m.chat_id == 7 && m.text == RECONNECT)
+            .count(),
+        1
+    );
+
+    // Deleting the household removes it from persisted state.
+    r4.on_message(&message("/leave yes", 7));
+    r4.wait_idle();
+    assert!(
+        store::read_map(h.bot.saved_path())["reconnected"]
+            .as_object()
+            .unwrap()
+            .get(&old.id)
+            .is_none()
+    );
+
+    // Ghost household ids left in bot.json are pruned on resume.
+    let mut data = store::read_map(h.bot.saved_path());
+    data.insert("reconnected".to_string(), json!({"ghost": 123}));
+    store::write(h.bot.saved_path(), &Value::Object(data)).unwrap();
+    let r5 = h.restarted();
+    r5.resume();
+    assert!(
+        store::read_map(h.bot.saved_path())["reconnected"]
+            .as_object()
+            .unwrap()
+            .is_empty()
+    );
 }
