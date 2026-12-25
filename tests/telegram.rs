@@ -446,6 +446,92 @@ fn token_never_leaks_in_errors_or_debug() {
     assert!(!dbg.contains(secret), "token leaked in Debug: {dbg}");
 }
 
+#[test]
+fn non_2xx_http_error_includes_redacted_json_description_when_present() {
+    let secret = "987654321:SUPER_SECRET_HTTP_ERR_TOKEN";
+
+    // Standard Telegram Bot API non-2xx JSON error surfaces its description.
+    let http_json_err = MockHttp::new(|_| {
+        Ok(HttpResponse {
+            status: 400,
+            headers: HashMap::new(),
+            body: serde_json::to_vec(&json!({
+                "ok": false,
+                "error_code": 400,
+                "description": "Bad Request: chat not found",
+            }))
+            .unwrap(),
+        })
+    });
+    let tg = Telegram::with_http(secret, http_json_err);
+    let err = tg
+        .call("sendMessage", Duration::from_secs(40), json!({}))
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        err,
+        "sendMessage: HTTPError 400: Bad Request: chat not found"
+    );
+
+    // Token echoed inside a non-2xx JSON description is redacted.
+    let http_secret_desc = MockHttp::new(move |_| {
+        Ok(HttpResponse {
+            status: 401,
+            headers: HashMap::new(),
+            body: serde_json::to_vec(&json!({
+                "ok": false,
+                "error_code": 401,
+                "description": format!("Unauthorized for bot{secret}"),
+            }))
+            .unwrap(),
+        })
+    });
+    let tg = Telegram::with_http(secret, http_secret_desc);
+    let err = tg
+        .call("getMe", Duration::from_secs(40), json!({}))
+        .unwrap_err()
+        .to_string();
+    assert!(!err.contains(secret), "token leaked in HTTP error: {err}");
+    assert_eq!(err, "getMe: HTTPError 401: Unauthorized for bot<redacted>");
+
+    // Non-JSON body (e.g. HTML 502 gateway page) preserves plain HTTPError status.
+    let http_html = MockHttp::new(move |req| {
+        Ok(HttpResponse {
+            status: 502,
+            headers: HashMap::new(),
+            body: format!("<html><body>502 Bad Gateway {}</body></html>", req.url).into_bytes(),
+        })
+    });
+    let tg = Telegram::with_http(secret, http_html);
+    let err = tg
+        .call("sendMessage", Duration::from_secs(40), json!({}))
+        .unwrap_err()
+        .to_string();
+    assert!(!err.contains(secret), "token leaked in HTML error: {err}");
+    assert_eq!(err, "sendMessage: HTTPError 502");
+
+    // JSON body without a non-empty string description preserves plain HTTPError status.
+    for body in [
+        json!({ "ok": false, "error_code": 500 }),
+        json!({ "ok": false, "description": "" }),
+        json!({ "ok": false, "description": 123 }),
+    ] {
+        let http_no_desc = MockHttp::new(move |_| {
+            Ok(HttpResponse {
+                status: 500,
+                headers: HashMap::new(),
+                body: serde_json::to_vec(&body).unwrap(),
+            })
+        });
+        let tg = Telegram::with_http(secret, http_no_desc);
+        let err = tg
+            .call("getUpdates", Duration::from_secs(40), json!({}))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, "getUpdates: HTTPError 500");
+    }
+}
+
 // --- Photo prefetch & multipart sendPhoto tests ---
 
 struct LogCapture(Arc<Mutex<Vec<(String, String)>>>);

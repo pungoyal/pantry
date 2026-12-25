@@ -150,6 +150,20 @@ impl Telegram {
             .map_err(|e| TelegramError(format!("{method}: {}", e.kind)))?;
 
         if !(200..300).contains(&resp.status) {
+            if let Some(desc) = serde_json::from_slice::<Value>(&resp.body)
+                .ok()
+                .and_then(|v| {
+                    v.get("description")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| self.redact(s))
+                })
+            {
+                return Err(TelegramError(format!(
+                    "{method}: HTTPError {}: {desc}",
+                    resp.status
+                )));
+            }
             return Err(TelegramError(format!(
                 "{method}: HTTPError {}",
                 resp.status
