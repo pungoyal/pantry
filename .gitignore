@@ -1,7 +1,13 @@
 .env
+.env.*
+!.env.example
+bot.env
 data/
 *.json.bak
 session.json
+households.json
+*.pem
+*.key
 __pycache__/
 *.egg-info/
 .venv/

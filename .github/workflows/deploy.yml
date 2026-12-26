@@ -22,6 +22,7 @@ jobs:
     uses: ./.github/workflows/checks.yml
 
   image:  # builds while checks run; deploy needs both
+    if: github.ref == 'refs/heads/main'
     timeout-minutes: 30
     runs-on: ubuntu-26.04-arm
     permissions:
@@ -51,6 +52,7 @@ jobs:
           provenance: false
 
   deploy:
+    if: github.ref == 'refs/heads/main'
     needs: [checks, image]
     timeout-minutes: 30  # pull, a 10 minute stop, 6 minutes of health checks
     runs-on: ubuntu-26.04-arm
@@ -69,18 +71,58 @@ jobs:
           known-hosts: ${{ vars.SSH_KNOWN_HOSTS }}
           private-key: ${{ secrets.SSH_PRIVATE_KEY }}
 
-      - name: Write the bot's settings
+      - name: Prepare the box (Docker and the deploy directory, first time only)
+        run: |
+          DIR="${DIR%/}"
+          if [[ ! "$DIR" =~ ^/[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)+$ || "$DIR" == *".."* || "$DIR" == *$'\n'* || "$DIR" == *$'\r'* ]]; then
+            echo "::error::DEPLOY_DIR contains invalid characters." >&2
+            exit 1
+          fi
+          ssh box bash -s -- "$(printf '%q' "$DIR")" <<'EOF'
+          set -euo pipefail
+          dir=$1
+          if ! command -v docker >/dev/null || ! docker compose version >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends docker.io docker-compose-v2
+            sudo usermod -aG docker "$USER"
+          fi
+          if [ ! -d "$dir" ]; then
+            sudo install -d -m 700 -o "$USER" "$dir"
+          elif [ -O "$dir" ]; then
+            chmod 700 "$dir"
+          else
+            sudo chown "$USER" "$dir" && sudo chmod 700 "$dir"
+          fi
+          EOF
+
+      - name: Write and ship config
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_ADMIN_ID: ${{ vars.TELEGRAM_ADMIN_ID }}
           LOG_LEVEL: ${{ vars.LOG_LEVEL }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY || secrets.GOOGLE_API_KEY }}
         run: |
+          trap 'rm -f bot.env' EXIT
+          DIR="${DIR%/}"
+          if [[ ! "$DIR" =~ ^/[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)+$ || "$DIR" == *".."* || "$DIR" == *$'\n'* || "$DIR" == *$'\r'* ]]; then
+            echo "::error::DEPLOY_DIR contains invalid characters." >&2
+            exit 1
+          fi
           required=(TELEGRAM_BOT_TOKEN TELEGRAM_ADMIN_ID GEMINI_API_KEY)
           optional=(LOG_LEVEL)
           for name in "${required[@]}"; do
             [ -n "${!name}" ] || { echo "::error::$name is unset in the oracle-cloud environment." >&2; exit 1; }
+            if [[ "${!name}" == *$'\n'* || "${!name}" == *$'\r'* ]]; then
+              echo "::error::$name must not contain newlines." >&2
+              exit 1
+            fi
           done
+          if [ -n "$LOG_LEVEL" ]; then
+            if [[ "$LOG_LEVEL" == *$'\n'* || "$LOG_LEVEL" == *$'\r'* || ! "$LOG_LEVEL" =~ ^[A-Za-z0-9_=,:-]+$ ]]; then
+              echo "::error::LOG_LEVEL contains invalid characters." >&2
+              exit 1
+            fi
+          fi
           (
             umask 077
             {
@@ -90,28 +132,49 @@ jobs:
               done
             } > bot.env
           )
-
-      - name: Prepare the box (Docker and the deploy directory, first time only)
-        run: |
-          ssh box 'command -v docker >/dev/null || { curl -fsSL https://get.docker.com | sudo sh && sudo usermod -aG docker "$USER"; }'
-          ssh box "[ -w '$DIR' ] || sudo install -d -m 700 -o \"\$USER\" '$DIR'"
-
-      - name: Ship config
-        run: |
           scp -q compose.yaml scripts/box.sh box:"$DIR/"
-          scp -q bot.env box:"$DIR/.env"
-          ssh box "chmod 600 '$DIR/.env' && chmod 700 '$DIR/box.sh'"
-          rm bot.env
+          ssh box bash -s -- "$(printf '%q' "$DIR")" <<'EOF'
+          set -euo pipefail
+          chmod 700 "$1" "$1/box.sh"
+          EOF
+          ssh box "$(printf '%q' "$DIR/box.sh")" write-env < bot.env
 
       - name: Pull and restart
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ACTOR: ${{ github.actor }}
+          TAG: ${{ needs.image.outputs.tag }}
         run: |
-          # The box logs in to ghcr only for this pull; the short-lived token is not kept.
-          printf '%s' "$GHCR_TOKEN" | ssh box "docker login ghcr.io -u '$ACTOR' --password-stdin" >/dev/null
-          trap 'ssh box "docker logout ghcr.io" >/dev/null' EXIT
-          ssh box "'$DIR/box.sh' deploy '$IMAGE:${{ needs.image.outputs.tag }}'"
+          DIR="${DIR%/}"
+          if [[ ! "$DIR" =~ ^/[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)+$ || "$DIR" == *".."* || "$DIR" == *$'\n'* || "$DIR" == *$'\r'* ]]; then
+            echo "::error::DEPLOY_DIR contains invalid characters." >&2
+            exit 1
+          fi
+          if [[ "$ACTOR" == *$'\n'* || "$ACTOR" == *$'\r'* || ! "$ACTOR" =~ ^[A-Za-z0-9._-]+(\[bot\])?$ ]]; then
+            echo "::error::github.actor contains invalid characters." >&2
+            exit 1
+          fi
+          if [[ "$TAG" == *$'\n'* || "$TAG" == *$'\r'* || ! "$TAG" =~ ^[a-f0-9]{7,40}$ ]]; then
+            echo "::error::image tag contains invalid characters." >&2
+            exit 1
+          fi
+          # The box logs in to ghcr only for this pull; box.sh logs out immediately after pull,
+          # and the EXIT trap guarantees logout even if the pull itself fails.
+          printf '%s' "$GHCR_TOKEN" | ssh box docker login ghcr.io --password-stdin -u "$(printf '%q' "$ACTOR")" >/dev/null
+          trap 'ssh box docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+          ssh box bash -s -- "$(printf '%q' "$DIR")" "$(printf '%q' "$IMAGE:$TAG")" <<'EOF'
+          set -euo pipefail
+          "$1/box.sh" deploy "$2"
+          EOF
 
       - name: Self-check
-        run: ssh box "'$DIR/box.sh' check"
+        run: |
+          DIR="${DIR%/}"
+          if [[ ! "$DIR" =~ ^/[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)+$ || "$DIR" == *".."* || "$DIR" == *$'\n'* || "$DIR" == *$'\r'* ]]; then
+            echo "::error::DEPLOY_DIR contains invalid characters." >&2
+            exit 1
+          fi
+          ssh box bash -s -- "$(printf '%q' "$DIR")" <<'EOF'
+          set -euo pipefail
+          "$1/box.sh" check
+          EOF

@@ -2,9 +2,10 @@
 # Runs on the box, copied next to compose.yaml by the deploy workflow and called over `ssh box`.
 # Only ever touches its own directory, the pantry compose project and its volume.
 #
+#   write-env     atomically write .env from stdin with 0600 permissions
 #   deploy IMAGE  pull IMAGE and (re)start
 #   check         self-check inside the running bot
-#   logs          the bot's recent log lines and health
+#   logs          the bot's recent log lines and health (for direct SSH debugging)
 #   remove        stop and delete everything, volume included
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -13,12 +14,19 @@ compose() { docker compose --env-file .image "$@"; }
 in_bot() { compose exec -T pantry "$@"; }
 
 wait_healthy() {
+  local id status
   for _ in $(seq 72); do
-    [ "$(docker inspect -f '{{.State.Health.Status}}' "$(compose ps -q pantry)" 2>/dev/null)" = healthy ] && return
+    id=$(compose ps -q pantry)
+    [ -n "$id" ] && [ "$(docker inspect -f '{{.State.Health.Status}}' "$id" 2>/dev/null)" = healthy ] && return
     sleep 5
   done
-  compose logs --tail 50 pantry >&2
-  echo "the bot did not become healthy" >&2
+  id=$(compose ps -q pantry)
+  if [ -n "$id" ]; then
+    status=$(docker inspect -f 'state={{.State.Status}} health={{.State.Health.Status}} exit={{.State.ExitCode}}' "$id" 2>/dev/null || echo "unknown")
+  else
+    status="container not found"
+  fi
+  echo "the bot did not become healthy ($status); inspect logs in Loki ({service_name=\"pantry\"}) or over SSH" >&2
   return 1
 }
 
@@ -31,14 +39,23 @@ moving() {
   old=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$id" | sed -n 's/^TELEGRAM_BOT_TOKEN=//p')
   new=$(sed -n 's/^TELEGRAM_BOT_TOKEN=//p' .env)
   [ -n "$old" ] && [ "$old" != "$new" ] || return 0
-  OLD_TELEGRAM_BOT_TOKEN=$old compose run --rm --no-deps -e OLD_TELEGRAM_BOT_TOKEN pantry pantry moved
+  OLD_TELEGRAM_BOT_TOKEN="$old" compose run --rm --no-deps -e OLD_TELEGRAM_BOT_TOKEN pantry pantry moved
 }
 
 case "${1:?command}" in
+  write-env)
+    umask 077
+    tmp=$(mktemp .env.XXXXXX)
+    trap 'rm -f "$tmp"' EXIT
+    cat > "$tmp"
+    chmod 600 "$tmp"
+    mv -f "$tmp" .env
+    ;;
   deploy)
     export APP_IMAGE="${2:?image}"
     echo "APP_IMAGE=$APP_IMAGE" > .image  # so later commands (and reboots) use the same image
     compose pull -q
+    docker logout ghcr.io >/dev/null 2>&1 || true  # drop short-lived CI token before the long stop/health wait
     moving
     compose up -d --remove-orphans  # the old bot finishes its jobs first: stop_grace_period
     wait_healthy
@@ -52,8 +69,13 @@ case "${1:?command}" in
     compose logs --no-log-prefix --tail 200 pantry
     ;;
   remove)
+    dir=$(pwd -P)
+    if [[ "$dir" != /*/* || "$dir" != *pantry* || ! -f "$dir/compose.yaml" || ! -f "$dir/box.sh" ]]; then
+      echo "refusing to remove unexpected directory: $dir" >&2
+      exit 1
+    fi
     compose down --volumes --rmi all --remove-orphans
-    sudo rm -rf -- "$PWD"  # the directory sits in /opt
+    sudo rm -rf -- "$dir"  # the directory sits in /opt
     ;;
   *)
     echo "unknown command: $1" >&2

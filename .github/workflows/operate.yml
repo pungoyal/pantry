@@ -7,9 +7,9 @@ on:
       action:
         description: What to do
         type: choice
+        required: true
         options:
           - check            # the shop, Gemini API, and each account's login and address
-          - logs             # the bot's recent log lines and health
           - remove           # stop the bot and delete everything on the box, data included
       confirm:
         description: Type the action name again to confirm "remove"
@@ -24,14 +24,48 @@ concurrency:
 
 jobs:
   run:
-    timeout-minutes: 15  # `remove` stops the bot, which may finish an order first
+    if: github.ref == 'refs/heads/main' && inputs.action == 'check'
+    timeout-minutes: 5
     runs-on: ubuntu-26.04-arm
     environment: oracle-cloud
     env:
       DIR: ${{ vars.DEPLOY_DIR || '/opt/pantry' }}
       ACTION: ${{ inputs.action }}
     steps:
-      - if: inputs.action == 'remove' && inputs.confirm != 'remove'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          sparse-checkout: .github/actions
+      - uses: ./.github/actions/box
+        with:
+          host: ${{ vars.SSH_HOST }}
+          user: ${{ vars.SSH_USER }}
+          known-hosts: ${{ vars.SSH_KNOWN_HOSTS }}
+          private-key: ${{ secrets.SSH_PRIVATE_KEY }}
+      - run: |
+          DIR="${DIR%/}"
+          if [[ ! "$DIR" =~ ^/[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)+$ || "$DIR" == *".."* || "$DIR" == *$'\n'* || "$DIR" == *$'\r'* ]]; then
+            echo "::error::DEPLOY_DIR contains invalid characters." >&2
+            exit 1
+          fi
+          if [ "$ACTION" != "check" ]; then
+            echo "::error::unexpected action: $ACTION" >&2
+            exit 1
+          fi
+          ssh box bash -s -- "$(printf '%q' "$DIR")" "$(printf '%q' "$ACTION")" <<'EOF'
+          set -euo pipefail
+          "$1/box.sh" "$2"
+          EOF
+
+  remove:
+    if: github.ref == 'refs/heads/main' && inputs.action == 'remove'
+    timeout-minutes: 15  # `remove` stops the bot, which may finish an order first
+    runs-on: ubuntu-26.04-arm
+    environment: oracle-cloud-destructive
+    env:
+      DIR: ${{ vars.DEPLOY_DIR || '/opt/pantry' }}
+      ACTION: ${{ inputs.action }}
+    steps:
+      - if: inputs.confirm != 'remove'
         run: |
           echo "::error::Type 'remove' in confirm to delete the bot and its data." >&2
           exit 1
@@ -44,4 +78,17 @@ jobs:
           user: ${{ vars.SSH_USER }}
           known-hosts: ${{ vars.SSH_KNOWN_HOSTS }}
           private-key: ${{ secrets.SSH_PRIVATE_KEY }}
-      - run: ssh box "'$DIR/box.sh' $ACTION"
+      - run: |
+          DIR="${DIR%/}"
+          if [[ ! "$DIR" =~ ^/[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)+$ || "$DIR" == *".."* || "$DIR" == *$'\n'* || "$DIR" == *$'\r'* ]]; then
+            echo "::error::DEPLOY_DIR contains invalid characters." >&2
+            exit 1
+          fi
+          if [ "$ACTION" != "remove" ]; then
+            echo "::error::unexpected action: $ACTION" >&2
+            exit 1
+          fi
+          ssh box bash -s -- "$(printf '%q' "$DIR")" "$(printf '%q' "$ACTION")" <<'EOF'
+          set -euo pipefail
+          "$1/box.sh" "$2"
+          EOF
