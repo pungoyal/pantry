@@ -14,15 +14,16 @@ order is reported, never retried.
 
 ## Deploy
 
-GitHub environment `oracle-cloud`: variables `TELEGRAM_ADMIN_ID`, `SSH_HOST`, `SSH_USER`,
-`SSH_KNOWN_HOSTS`, optional `DEPLOY_DIR`; secrets `TELEGRAM_BOT_TOKEN`, `SSH_PRIVATE_KEY`,
-`GEMINI_API_KEY`. A push to `main` deploys; a new bot token makes the old bot point everyone to
-the new one first. *Actions → Operate* runs `check`, `logs` or `remove`.
+GitHub environment `oracle-cloud` (`main` branch only): variables `TELEGRAM_ADMIN_ID`, `SSH_HOST`,
+`SSH_USER`, `SSH_KNOWN_HOSTS`, optional `DEPLOY_DIR`; secrets `TELEGRAM_BOT_TOKEN`,
+`SSH_PRIVATE_KEY`, `GEMINI_API_KEY`. A push to `main` deploys; a new bot token makes the old bot
+point everyone to the new one first. *Actions → Operate* runs `check` (`oracle-cloud`) or `remove`
+(separate `oracle-cloud-destructive` environment with required reviewers and SSH settings).
 
 Logs: Loki, `{service_name="pantry"}`; never message text.
 
 ## Develop
 
 ```sh
-cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test --locked && python3 -m unittest discover -s site -p 'test_*.py'
+cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked && python3 -m unittest discover -s site -p 'test_*.py'
 ```

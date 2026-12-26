@@ -22,14 +22,13 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo fmt --check
-      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
       - run: python3 -m unittest discover -s site -p 'test_*.py' -v
       - run: python3 site/build.py "$(mktemp -d)"
       - name: No personal data or secrets
         run: |
-          if git grep -nIE '(\+91[ -]?[0-9]{5}|bot[0-9]{8,}:[A-Za-z0-9_-]{30,}|tskey-[a-z]+-[A-Za-z0-9]{10,})' -- ':!*.md'; then exit 1; fi
-          if git ls-files | grep -E '(^|/)(\.env|session\.json)$'; then exit 1; fi
+          if git grep -nIE '(\+91[ -]?[0-9]{5}|(bot)?[0-9]{8,10}:[A-Za-z0-9_-]{35}|bot[0-9]{8,}:[A-Za-z0-9_-]{30,}|tskey-[a-z]+-[A-Za-z0-9]{10,}|AIza[0-9A-Za-z_-]{35}|-----BEGIN ([A-Z ]+ )?PRIVATE KEY-----)'; then exit 1; fi
+          if git ls-files | grep -E '(^|/)(\.env(\..*)?|bot\.env|session\.json|households\.json|.*\.(pem|key))$' | grep -vE '(^|/)\.env\.example$'; then exit 1; fi
       - name: Workflows
-        # SC2029: `ssh box "$DIR/..."` expands on the runner on purpose
-        run: docker run --rm -e SHELLCHECK_OPTS='-e SC2029' -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.7 -color
+        run: docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.7 -color

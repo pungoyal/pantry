@@ -16,12 +16,22 @@ runs:
         SSH_PRIVATE_KEY: ${{ inputs.private-key }}
       run: |
         for name in SSH_HOST SSH_USER SSH_KNOWN_HOSTS SSH_PRIVATE_KEY; do
-          [ -n "${!name}" ] || { echo "::error::$name is unset in the oracle-cloud environment." >&2; exit 1; }
+          [ -n "${!name}" ] || { echo "::error::$name is unset in the GitHub environment." >&2; exit 1; }
         done
+        if [[ "$SSH_HOST" == *$'\n'* || "$SSH_HOST" == *$'\r'* || ! "$SSH_HOST" =~ ^[A-Za-z0-9._:-]+$ ]]; then
+          echo "::error::SSH_HOST contains invalid characters." >&2
+          exit 1
+        fi
+        if [[ "$SSH_USER" == *$'\n'* || "$SSH_USER" == *$'\r'* || ! "$SSH_USER" =~ ^[A-Za-z0-9._-]+$ ]]; then
+          echo "::error::SSH_USER contains invalid characters." >&2
+          exit 1
+        fi
         mkdir -p ~/.ssh && chmod 700 ~/.ssh
-        (umask 077; printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/box)
-        printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
-        cat > ~/.ssh/config <<CONFIG
+        (
+          umask 077
+          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/box
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          cat > ~/.ssh/config <<CONFIG
         Host box
           HostName $SSH_HOST
           User $SSH_USER
@@ -35,3 +45,4 @@ runs:
           ServerAliveInterval 15
           ServerAliveCountMax 4
         CONFIG
+        )
