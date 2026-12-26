@@ -33,13 +33,13 @@ wait_healthy() {
 # A new bot token: before the running bot stops, it tells everyone where the new one is.
 # Fails, keeping the running bot, if the new token doesn't work.
 moving() {
-  local id old new
+  local compose_file="${1:-compose.yaml}" env_file="${2:-.image}" id old new
   id=$(compose ps -q pantry)
   [ -n "$id" ] || return 0
   old=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$id" | sed -n 's/^TELEGRAM_BOT_TOKEN=//p')
   new=$(sed -n 's/^TELEGRAM_BOT_TOKEN=//p' .env)
   [ -n "$old" ] && [ "$old" != "$new" ] || return 0
-  OLD_TELEGRAM_BOT_TOKEN="$old" compose run --rm --no-deps -e OLD_TELEGRAM_BOT_TOKEN pantry pantry moved
+  OLD_TELEGRAM_BOT_TOKEN="$old" docker compose -f "$compose_file" --env-file "$env_file" run --rm --no-deps -e OLD_TELEGRAM_BOT_TOKEN pantry pantry moved
 }
 
 case "${1:?command}" in
@@ -52,15 +52,27 @@ case "${1:?command}" in
     mv -f "$tmp" .env
     ;;
   deploy)
-    export APP_IMAGE="${2:?image}"
-    [ ! -f compose.yaml ] || cp -p compose.yaml compose.yaml.previous
-    [ ! -f .image ] || cp -p .image .image.previous
-    [ ! -f compose.yaml.next ] || mv -f compose.yaml.next compose.yaml
-    printf 'APP_IMAGE=%s\n' "$APP_IMAGE" > .image  # so later commands (and reboots) use the same image
+    image="${2:?image}"
+    # Never export APP_IMAGE: process env overrides --env-file .image and would defeat rollback.
+    unset APP_IMAGE
+    next_compose=compose.yaml
+    [ ! -f compose.yaml.next ] || next_compose=compose.yaml.next
+    printf 'APP_IMAGE=%s\n' "$image" > .image.next
+
+    docker compose -f "$next_compose" --env-file .image.next pull -q
+    docker logout ghcr.io >/dev/null 2>&1 || true  # drop short-lived CI token before the long stop/health wait
+    moving "$next_compose" .image.next
+
+    # Preserve existing .previous on retry after an interrupted deploy.
+    [ -f compose.yaml.previous ] || [ ! -f compose.yaml ] || cp -p compose.yaml compose.yaml.previous
+    [ -f .image.previous ] || [ ! -f .image ] || cp -p .image .image.previous
+    [ "$next_compose" = compose.yaml ] || mv -f compose.yaml.next compose.yaml
+    mv -f .image.next .image  # so later commands (and reboots) use the same image
 
     rollback() {
       trap - EXIT
       set +e
+      unset APP_IMAGE
       echo "deploy failed; restoring previous release" >&2
       if [ -f compose.yaml.previous ] && [ -f .image.previous ]; then
         mv -f compose.yaml.previous compose.yaml
@@ -72,15 +84,12 @@ case "${1:?command}" in
     }
     trap rollback EXIT
 
-    compose pull -q
-    docker logout ghcr.io >/dev/null 2>&1 || true  # drop short-lived CI token before the long stop/health wait
-    moving
     compose up -d --no-build --remove-orphans  # the old bot finishes its jobs first: stop_grace_period
     wait_healthy
     trap - EXIT
     rm -f compose.yaml.previous .image.previous
     # -a: short-SHA tags are not dangling, so `prune -f` alone never removes older releases.
-    docker image prune -af --filter "label=org.opencontainers.image.source=https://github.com/pungoyal/pantry" >/dev/null
+    docker image prune -af --filter "label=org.opencontainers.image.source=https://github.com/pungoyal/pantry" >/dev/null || true
     ;;
   check)
     in_bot pantry check
