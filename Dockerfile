@@ -1,4 +1,4 @@
-FROM rust:1.100-slim-trixie AS builder
+FROM rust:1.100-slim-trixie@sha256:ad7ede69a91f2774ba938f9beeb7971568f056854f269b7be7b27cfb4d72062e AS builder
 
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
@@ -11,7 +11,7 @@ COPY src ./src
 RUN touch src/lib.rs src/main.rs \
  && cargo build --release --locked
 
-FROM debian:trixie-slim
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 
 # uid 1001 owns the existing /data volume
 RUN apt-get update && apt-get install -y --no-install-recommends \
