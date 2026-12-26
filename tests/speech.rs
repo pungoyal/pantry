@@ -38,8 +38,8 @@ impl MockHttp {
 }
 
 impl HttpClient for MockHttp {
-    fn send(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
-        self.requests.lock().unwrap().push(req);
+    fn send(&self, req: &HttpRequest) -> Result<HttpResponse, HttpError> {
+        self.requests.lock().unwrap().push(req.clone());
         self.responses
             .lock()
             .unwrap()
@@ -380,12 +380,12 @@ fn transcribe_uses_send_limited_and_rejects_oversized_response_without_retry() {
         responses: Mutex<VecDeque<Result<HttpResponse, HttpError>>>,
     }
     impl HttpClient for LimitedMock {
-        fn send(&self, _req: HttpRequest) -> Result<HttpResponse, HttpError> {
+        fn send(&self, _req: &HttpRequest) -> Result<HttpResponse, HttpError> {
             panic!("expected send_limited, not unbounded send");
         }
         fn send_limited(
             &self,
-            _req: HttpRequest,
+            _req: &HttpRequest,
             max_bytes: usize,
         ) -> Result<HttpResponse, HttpError> {
             self.limits.lock().unwrap().push(max_bytes);
@@ -413,4 +413,45 @@ fn transcribe_uses_send_limited_and_rejects_oversized_response_without_retry() {
     let err = transcriber.transcribe(&audio, &[]).unwrap_err();
     assert!(matches!(err, SpeechError::InvalidReply(_)), "got {err:?}");
     assert_eq!(*http.limits.lock().unwrap(), vec![MAX_RESPONSE_BYTES]);
+}
+
+#[test]
+fn transcribe_reuses_same_body_buffer_without_cloning_across_retries() {
+    struct PtrTrackingHttp {
+        body_ptrs: Mutex<Vec<usize>>,
+        responses: Mutex<VecDeque<Result<HttpResponse, HttpError>>>,
+    }
+    impl HttpClient for PtrTrackingHttp {
+        fn send(&self, req: &HttpRequest) -> Result<HttpResponse, HttpError> {
+            let ptr = req.body.as_deref().expect("audio payload").as_ptr() as usize;
+            self.body_ptrs.lock().unwrap().push(ptr);
+            self.responses.lock().unwrap().pop_front().unwrap()
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let audio = dir.path().join("voice.oga");
+    fs::write(&audio, b"OggS-audio-data").unwrap();
+
+    let http = Arc::new(PtrTrackingHttp {
+        body_ptrs: Mutex::new(Vec::new()),
+        responses: Mutex::new(
+            vec![
+                json_resp(503, json!({"error": "busy"})),
+                ok_transcript(json!([{ "text": "2 milk" }])),
+            ]
+            .into(),
+        ),
+    });
+    let transcriber =
+        GeminiTranscriber::with_http("k", http.clone()).with_retry_delay(Duration::ZERO);
+    let text = transcriber.transcribe(&audio, &[]).unwrap();
+    assert_eq!(text, "2 milk");
+
+    let ptrs = http.body_ptrs.lock().unwrap();
+    assert_eq!(ptrs.len(), 2);
+    assert_eq!(
+        ptrs[0], ptrs[1],
+        "request body must be borrowed, not cloned"
+    );
 }

@@ -148,7 +148,7 @@ impl Telegram {
         // Never let the token-bearing URL or transport error detail reach errors or logs.
         let resp = self
             .http
-            .send_limited(req, MAX_API_BODY_BYTES)
+            .send_limited(&req, MAX_API_BODY_BYTES)
             .map_err(|e| TelegramError(format!("{method}: {}", e.kind)))?;
         if resp.body.len() > MAX_API_BODY_BYTES {
             return Err(TelegramError(format!("{method}: ResponseTooLarge")));
@@ -220,7 +220,7 @@ impl Telegram {
             body: None,
             timeout: PHOTO_PREFETCH_TIMEOUT,
         };
-        let resp = self.http.send_limited(req, MAX_PHOTO_BYTES).ok()?;
+        let resp = self.http.send_limited(&req, MAX_PHOTO_BYTES).ok()?;
         if resp.status != 200 || resp.body.is_empty() || resp.body.len() > MAX_PHOTO_BYTES {
             return None;
         }
@@ -588,7 +588,7 @@ impl TelegramApi for Telegram {
         };
         let resp = self
             .http
-            .send_limited(req, MAX_AUDIO_BYTES)
+            .send_limited(&req, MAX_AUDIO_BYTES)
             .map_err(|e| TelegramError(format!("download: {}", e.kind)))?;
         if !(200..300).contains(&resp.status) {
             return Err(TelegramError(format!(

@@ -245,7 +245,7 @@ impl Transcribe for GeminiTranscriber {
         };
         let resp = send_with_retries(
             self.http.as_ref(),
-            req,
+            &req,
             TRANSCRIBE_ATTEMPTS,
             self.retry_delay,
         )

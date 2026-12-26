@@ -4839,3 +4839,79 @@ fn leaving_last_member_with_active_hold_does_not_resurrect_household_dir() {
             .is_none()
     );
 }
+
+#[test]
+fn unapproved_short_ttl_id_does_not_evict_six_hour_welcome_cooldown() {
+    let h = Harness::new();
+    // Unapproved user triggers 6h welcome cooldown.
+    h.bot.on_message(&message("hi", 77));
+    let count_welcomes = || {
+        h.tg.sent()
+            .into_iter()
+            .filter(|m| m.chat_id == 77 && m.text.starts_with("👋 Hi "))
+            .count()
+    };
+    let count_ids = || {
+        h.tg.sent()
+            .into_iter()
+            .filter(|m| m.chat_id == 77 && m.text == "Your Telegram id is 77.")
+            .count()
+    };
+    assert_eq!(count_welcomes(), 1);
+
+    // Advance 61s and send /id (60s TTL); must NOT evict the 6h welcome entry.
+    h.bot.age_unapproved_replies(ChronoDuration::seconds(61));
+    h.bot.on_message(&message("/id", 77));
+    assert_eq!(count_ids(), 1);
+
+    // Another message must still be throttled by the 6h welcome cooldown.
+    h.bot.on_message(&message("hi again", 77));
+    assert_eq!(count_welcomes(), 1);
+
+    // Advance another 61s: /id expires and replies again, while welcome is still throttled.
+    h.bot.age_unapproved_replies(ChronoDuration::seconds(61));
+    h.bot.on_message(&message("/id", 77));
+    h.bot.on_message(&message("hi a third time", 77));
+    assert_eq!(count_ids(), 2);
+    assert_eq!(count_welcomes(), 1);
+
+    // Advance past 6h: welcome cooldown expires and replies again.
+    h.bot.age_unapproved_replies(ChronoDuration::hours(6));
+    h.bot.on_message(&message("hi after 6h", 77));
+    assert_eq!(count_welcomes(), 2);
+}
+
+#[test]
+fn duplicate_valid_invite_join_is_deduplicated_while_worker_busy() {
+    let h = Harness::new();
+    let hh = h.connect_shop();
+    let code = h.bot.accounts().invite(&hh.id);
+
+    let pause = h.pause_worker();
+    for _ in 0..4 {
+        h.bot.on_message(&message(&format!("/start {code}"), 88));
+    }
+    // 1 paused custom blocker + 1 deduplicated Job::Join (not 4).
+    assert_eq!(h.bot.unfinished_tasks(), 2);
+
+    pause.resume();
+    h.sent("🎉 Welcome! You now order with", 88, "");
+    h.bot.wait_idle();
+
+    let welcomes: Vec<_> =
+        h.tg.sent()
+            .into_iter()
+            .filter(|m| m.chat_id == 88 && m.text.starts_with("🎉 Welcome!"))
+            .collect();
+    let expired: Vec<_> =
+        h.tg.sent()
+            .into_iter()
+            .filter(|m| m.chat_id == 88 && m.text.contains("expired or was used"))
+            .collect();
+    assert_eq!(welcomes.len(), 1);
+    assert!(
+        expired.is_empty(),
+        "unexpected expired replies: {expired:?}"
+    );
+    assert_eq!(h.bot.accounts().household_of(88).unwrap().id, hh.id);
+}

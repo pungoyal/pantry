@@ -37,9 +37,9 @@ impl MockHttp {
 }
 
 impl HttpClient for MockHttp {
-    fn send(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
-        let resp = (self.handler)(&req);
-        self.requests.lock().unwrap().push(req);
+    fn send(&self, req: &HttpRequest) -> Result<HttpResponse, HttpError> {
+        let resp = (self.handler)(req);
+        self.requests.lock().unwrap().push(req.clone());
         resp
     }
 }
@@ -1130,9 +1130,27 @@ fn clear_basket_is_grounded_in_english_hinglish_and_hindi() {
         "sab hata do",
         "order rok do",
         "rehne do",
+        "rehne de",
+        "रहने दे",
         "never mind",
         "remove all",
         "delete the basket",
+        "don't order",
+        "don t order",
+        "do not order",
+        "don't send",
+        "don t send",
+        "don't send it",
+        "do not send",
+        "don't place",
+        "nahi chahiye",
+        "नहीं चाहिए",
+        "mat lao",
+        "मत लाओ",
+        "mat bhejo",
+        "मत भेजो",
+        "order mat",
+        "ऑर्डर मत",
         "सब कैंसल करो",
         "बास्केट खाली करो",
         "सब हटा दो",
@@ -1152,6 +1170,8 @@ fn clear_basket_is_grounded_in_english_hinglish_and_hindi() {
         "basket mein kya hai",
         "remove bread",
         "yoga mat",
+        "door mat",
+        "do not disturb",
     ] {
         assert!(
             !grounded(&reply, text).clear_basket,
@@ -1271,12 +1291,12 @@ fn gemini_calls_use_send_limited_and_reject_oversized_responses_without_retry() 
         responses: Mutex<std::collections::VecDeque<Result<HttpResponse, HttpError>>>,
     }
     impl HttpClient for LimitedMock {
-        fn send(&self, _req: HttpRequest) -> Result<HttpResponse, HttpError> {
+        fn send(&self, _req: &HttpRequest) -> Result<HttpResponse, HttpError> {
             panic!("expected send_limited, not unbounded send");
         }
         fn send_limited(
             &self,
-            _req: HttpRequest,
+            _req: &HttpRequest,
             max_bytes: usize,
         ) -> Result<HttpResponse, HttpError> {
             self.limits.lock().unwrap().push(max_bytes);

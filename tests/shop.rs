@@ -449,7 +449,7 @@ impl FakeZepto {
 }
 
 impl HttpClient for FakeZepto {
-    fn send(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
+    fn send(&self, req: &HttpRequest) -> Result<HttpResponse, HttpError> {
         let mut st = self.state.lock().unwrap();
         if st.transport_error {
             return Err(HttpError::transport("ConnectionFailed", "offline"));
@@ -1277,12 +1277,14 @@ fn addressed_tool_refusal_redacts_said_from_logs_and_truncates_first_line() {
     );
 }
 
+type ScriptedHandler = Box<dyn Fn(&HttpRequest) -> Result<HttpResponse, HttpError> + Send + Sync>;
+
 struct ScriptedHttp {
-    handler: Box<dyn Fn(HttpRequest) -> Result<HttpResponse, HttpError> + Send + Sync>,
+    handler: ScriptedHandler,
 }
 
 impl HttpClient for ScriptedHttp {
-    fn send(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
+    fn send(&self, req: &HttpRequest) -> Result<HttpResponse, HttpError> {
         (self.handler)(req)
     }
 }
@@ -1624,13 +1626,13 @@ struct DeleteOnTokenHttp {
 }
 
 impl HttpClient for DeleteOnTokenHttp {
-    fn send(&self, _req: HttpRequest) -> Result<HttpResponse, HttpError> {
+    fn send(&self, _req: &HttpRequest) -> Result<HttpResponse, HttpError> {
         panic!("expected shop requests to use send_limited");
     }
 
-    fn send_limited(&self, req: HttpRequest, max_bytes: usize) -> Result<HttpResponse, HttpError> {
+    fn send_limited(&self, req: &HttpRequest, max_bytes: usize) -> Result<HttpResponse, HttpError> {
         self.seen_limits.lock().unwrap().push(max_bytes);
-        let resp = self.inner.send(req.clone());
+        let resp = self.inner.send(req);
         if self.delete_on_token && req.url.ends_with("/token") {
             let _ = std::fs::remove_file(&self.login_file);
         }

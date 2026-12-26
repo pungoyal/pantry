@@ -69,12 +69,12 @@ pub const MAX_API_BODY_BYTES: usize = 4 * 1024 * 1024;
 /// Transport-level HTTP client.
 /// Non-2xx HTTP status codes MUST be returned as `Ok(HttpResponse)`, NOT `Err(HttpError)`.
 pub trait HttpClient: Send + Sync {
-    fn send(&self, req: HttpRequest) -> Result<HttpResponse, HttpError>;
+    fn send(&self, req: &HttpRequest) -> Result<HttpResponse, HttpError>;
 
     /// Like [`send`](Self::send), bounding the response read so callers can cap memory on
     /// untrusted/large responses. Reads at most `max_bytes + 1` bytes so callers can reject
     /// oversized bodies without buffering the full stream.
-    fn send_limited(&self, req: HttpRequest, max_bytes: usize) -> Result<HttpResponse, HttpError> {
+    fn send_limited(&self, req: &HttpRequest, max_bytes: usize) -> Result<HttpResponse, HttpError> {
         let _ = max_bytes;
         self.send(req)
     }
@@ -196,7 +196,7 @@ impl UreqHttpClient {
 
     fn send_with_cap(
         &self,
-        req: HttpRequest,
+        req: &HttpRequest,
         max_read: u64,
         reject_content_length_over: Option<u64>,
     ) -> Result<HttpResponse, HttpError> {
@@ -223,8 +223,8 @@ impl UreqHttpClient {
                 for (k, v) in &req.headers {
                     builder = builder.header(k.as_str(), v.as_str());
                 }
-                match req.body {
-                    Some(bytes) => builder.send(&bytes[..]),
+                match req.body.as_deref() {
+                    Some(bytes) => builder.send(bytes),
                     None => builder.send_empty(),
                 }
             }
@@ -268,11 +268,11 @@ impl UreqHttpClient {
 }
 
 impl HttpClient for UreqHttpClient {
-    fn send(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
+    fn send(&self, req: &HttpRequest) -> Result<HttpResponse, HttpError> {
         self.send_with_cap(req, DEFAULT_MAX_BODY_BYTES, Some(DEFAULT_MAX_BODY_BYTES))
     }
 
-    fn send_limited(&self, req: HttpRequest, max_bytes: usize) -> Result<HttpResponse, HttpError> {
+    fn send_limited(&self, req: &HttpRequest, max_bytes: usize) -> Result<HttpResponse, HttpError> {
         self.send_with_cap(
             req,
             (max_bytes as u64).saturating_add(1),
@@ -344,7 +344,7 @@ mod tests {
             serve_once(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nhello".to_vec());
         let err = client
             .send_limited(
-                HttpRequest {
+                &HttpRequest {
                     method: HttpMethod::Get,
                     url: url1,
                     headers: Vec::new(),
@@ -363,7 +363,7 @@ mod tests {
         let (url2, h2) = serve_once(raw);
         let resp = client
             .send_limited(
-                HttpRequest {
+                &HttpRequest {
                     method: HttpMethod::Get,
                     url: url2,
                     headers: Vec::new(),
@@ -382,7 +382,7 @@ mod tests {
             serve_once(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n0123456789".to_vec());
         let resp3 = client
             .send_limited(
-                HttpRequest {
+                &HttpRequest {
                     method: HttpMethod::Get,
                     url: url3,
                     headers: Vec::new(),
@@ -401,7 +401,7 @@ mod tests {
     fn ureq_client_enforces_https_only() {
         let client = UreqHttpClient::new();
         let err = client
-            .send(HttpRequest {
+            .send(&HttpRequest {
                 method: HttpMethod::Get,
                 url: "http://example.com/test".to_string(),
                 headers: vec![("x-goog-api-key".to_string(), "secret".to_string())],
@@ -445,7 +445,7 @@ mod tests {
             (HttpMethod::Post, Some(b"{}".to_vec())),
         ] {
             let resp = client
-                .send(HttpRequest {
+                .send(&HttpRequest {
                     method,
                     url: format!("http://{origin_addr}/api"),
                     headers: vec![
@@ -541,7 +541,7 @@ mod tests {
             "https://[::1]:443/secret",
         ] {
             let err = client
-                .send(HttpRequest {
+                .send(&HttpRequest {
                     method: HttpMethod::Get,
                     url: url.to_string(),
                     headers: Vec::new(),

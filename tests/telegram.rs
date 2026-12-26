@@ -42,9 +42,9 @@ impl MockHttp {
 }
 
 impl HttpClient for MockHttp {
-    fn send(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
-        let resp = (self.handler)(&req);
-        self.requests.lock().unwrap().push(req);
+    fn send(&self, req: &HttpRequest) -> Result<HttpResponse, HttpError> {
+        let resp = (self.handler)(req);
+        self.requests.lock().unwrap().push(req.clone());
         resp
     }
 }
@@ -1010,16 +1010,16 @@ struct LimitRecordingHttp {
 }
 
 impl HttpClient for LimitRecordingHttp {
-    fn send(&self, _req: HttpRequest) -> Result<HttpResponse, HttpError> {
+    fn send(&self, _req: &HttpRequest) -> Result<HttpResponse, HttpError> {
         panic!("expected send_limited rather than unbounded send");
     }
 
-    fn send_limited(&self, req: HttpRequest, max_bytes: usize) -> Result<HttpResponse, HttpError> {
+    fn send_limited(&self, req: &HttpRequest, max_bytes: usize) -> Result<HttpResponse, HttpError> {
         self.limits
             .lock()
             .unwrap()
             .push((req.url.clone(), max_bytes));
-        (self.handler)(&req)
+        (self.handler)(req)
     }
 }
 

@@ -268,7 +268,7 @@ fn send_request(
         body,
         timeout: Duration::from_secs(TIMEOUT_SECS),
     };
-    let resp = http.send_limited(req, MAX_API_BODY_BYTES).map_err(|e| {
+    let resp = http.send_limited(&req, MAX_API_BODY_BYTES).map_err(|e| {
         tracing::info!(host = %host_of(url), error = %e.kind, "shop unreachable");
         ShopError::new(NOT_ANSWERING)
     })?;

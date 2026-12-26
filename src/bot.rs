@@ -16,7 +16,7 @@ use serde_json::{Map, Value, json};
 
 use crate::accounts::{Accounts, Household, HouseholdUpdate};
 use crate::catalog::{
-    Choice, Product, Qty, combine, grouped, measure, normalize, plan, shown, size_of,
+    Choice, Product, Qty, add_qty, combine, grouped, measure, normalize, plan, shown, size_of,
     strip_quantity,
 };
 use crate::config::Config;
@@ -176,6 +176,8 @@ fn address_label(address: &str) -> &str {
     }
 }
 
+/// Tracks per-key expiry timestamps so entries with different TTLs can share one map
+/// without shorter-TTL checks evicting longer-TTL entries.
 fn prune_and_insert_ts<K: Eq + std::hash::Hash + Clone>(
     map: &mut HashMap<K, NaiveDateTime>,
     key: K,
@@ -183,17 +185,19 @@ fn prune_and_insert_ts<K: Eq + std::hash::Hash + Clone>(
     ttl_secs: i64,
     max_len: usize,
 ) -> bool {
-    let ttl = chrono::Duration::seconds(ttl_secs);
-    map.retain(|_, ts| now - *ts < ttl);
+    map.retain(|_, expires_at| *expires_at > now);
     if map.contains_key(&key) {
         return false;
     }
     if map.len() >= max_len
-        && let Some(oldest) = map.iter().min_by_key(|(_, ts)| *ts).map(|(k, _)| k.clone())
+        && let Some(soonest) = map
+            .iter()
+            .min_by_key(|(_, expires_at)| *expires_at)
+            .map(|(k, _)| k.clone())
     {
-        map.remove(&oldest);
+        map.remove(&soonest);
     }
-    map.insert(key, now);
+    map.insert(key, now + chrono::Duration::seconds(ttl_secs));
     true
 }
 
@@ -650,6 +654,7 @@ impl Job {
 struct JobQueueState {
     queue: VecDeque<(Job, LogContext)>,
     running: Option<Option<String>>,
+    running_join_uid: Option<i64>,
     unfinished: usize,
     closed: bool,
 }
@@ -666,6 +671,7 @@ impl JobQueue {
             state: Mutex::new(JobQueueState {
                 queue: VecDeque::new(),
                 running: None,
+                running_join_uid: None,
                 unfinished: 0,
                 closed: false,
             }),
@@ -702,6 +708,30 @@ impl JobQueue {
         true
     }
 
+    fn try_push_join(&self, job: Job, ctx: LogContext, max_pending_joins: usize) -> bool {
+        let Job::Join { uid, .. } = &job else {
+            return false;
+        };
+        let mut st = self.lock();
+        let pending_joins = st
+            .queue
+            .iter()
+            .filter(|(j, _)| matches!(j, Job::Join { .. }))
+            .count();
+        let already_pending = st.running_join_uid == Some(*uid)
+            || st
+                .queue
+                .iter()
+                .any(|(j, _)| matches!(j, Job::Join { uid: existing, .. } if existing == uid));
+        if already_pending || pending_joins >= max_pending_joins {
+            return false;
+        }
+        st.queue.push_back((job, ctx));
+        st.unfinished += 1;
+        self.has_item.notify_one();
+        true
+    }
+
     fn pop(&self) -> Option<(Job, LogContext)> {
         let mut st = self.lock();
         while st.queue.is_empty() && !st.closed {
@@ -709,12 +739,17 @@ impl JobQueue {
         }
         let item = st.queue.pop_front()?;
         st.running = Some(item.0.household_id().map(str::to_string));
+        st.running_join_uid = match &item.0 {
+            Job::Join { uid, .. } => Some(*uid),
+            _ => None,
+        };
         Some(item)
     }
 
     fn task_done(&self) {
         let mut st = self.lock();
         st.running = None;
+        st.running_join_uid = None;
         st.unfinished = st.unfinished.saturating_sub(1);
         if st.unfinished == 0 {
             self.all_done.notify_all();
@@ -2186,17 +2221,7 @@ impl BotInner {
         let mut ready = Vec::new();
         for (key, qty) in ready_items {
             let existing = basket_map.get(&key);
-            let combined_qty = match existing {
-                Some(prev) => combine(
-                    &[(key.clone(), prev.clone())],
-                    &[(key.clone(), qty.clone())],
-                )
-                .into_iter()
-                .next()
-                .map(|(_, q)| q)
-                .unwrap_or_else(|| qty.clone()),
-                None => qty.clone(),
-            };
+            let combined_qty = add_qty(existing, &qty);
             if let Some(usual) = orders::unusual(hh, &key, &combined_qty) {
                 checks.push(Check {
                     item: key,
@@ -3474,12 +3499,18 @@ impl BotInner {
             self.say(chat_id, &text, Some(&buttons), None, None);
             return;
         }
-        self.queue(Job::Join {
-            chat_id,
-            uid,
-            name: name.to_string(),
-            code,
-        });
+        if !self.jobs.try_push_join(
+            Job::Join {
+                chat_id,
+                uid,
+                name: name.to_string(),
+                code,
+            },
+            logs::get_context(),
+            MAX_QUEUED_PER_HOUSEHOLD,
+        ) {
+            tracing::info!(reason = "join already pending", "invite ignored");
+        }
     }
 
     fn complete_join(&self, chat_id: i64, uid: i64, name: &str, code: &str) {
@@ -4182,6 +4213,13 @@ impl Bot {
     pub fn with_picking<R>(&self, f: impl FnOnce(&mut IndexMap<String, Picking>) -> R) -> R {
         let mut st = self.inner.lock_state();
         f(&mut st.picking)
+    }
+
+    pub fn age_unapproved_replies(&self, delta: chrono::Duration) {
+        let mut st = self.inner.lock_state();
+        for expires_at in st.unapproved_replied.values_mut() {
+            *expires_at -= delta;
+        }
     }
 }
 

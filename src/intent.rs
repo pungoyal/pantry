@@ -51,7 +51,7 @@ static RESET_WORDS_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 static CLEAR_WORDS_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?:^|[^a-z\u{0900}-\u{0d7f}])(clear|cancel|empty|drop|abort|stop|discard|wipe|forget|never\s*mind|(?:remove|delete)\s+(?:all|everything|the\s+)?(?:basket|cart|order|all|everything)|khali|khaali|band|radd|rehne\s+do|rahne\s+do|hata[\p{L}\p{M}\p{N}_]*|nikaa?l[\p{L}\p{M}\p{N}_]*|rok[\p{L}\p{M}\p{N}_]*|chho[dr][\p{L}\p{M}\p{N}_]*|mat\s+(?:bhej|order|kar|manga)[\p{L}\p{M}\p{N}_]*|कैंस[ि]?ल|केंसेल|क्लियर|खाली|बंद|रद्द|रहने\s+दो|हटा[\p{L}\p{M}\p{N}_]*|निकाल[\p{L}\p{M}\p{N}_]*|रोक[\p{L}\p{M}\p{N}_]*|छोड़[\p{L}\p{M}\p{N}_]*|मत\s+(?:भेज|ऑर्डर|कर|मंगा)[\p{L}\p{M}\p{N}_]*)(?:$|[^a-z\u{0900}-\u{0d7f}])",
+        r"(?:^|[^a-z\u{0900}-\u{0d7f}])(clear|cancel|empty|drop|abort|stop|discard|wipe|forget|never\s*mind|(?:do\s+not|don\s?t)\s+(?:order|send|place)|(?:remove|delete)\s+(?:all|everything|the\s+)?(?:basket|cart|order|all|everything)|khali|khaali|band|radd|r[ae]hne\s+d(?:o|e|ijiy?e)|na?hin?\s+chahiy?e|order\s+mat|hata[\p{L}\p{M}\p{N}_]*|nikaa?l[\p{L}\p{M}\p{N}_]*|rok[\p{L}\p{M}\p{N}_]*|chho[dr][\p{L}\p{M}\p{N}_]*|mat\s+(?:bhej|order|kar|manga|laa?[on])[\p{L}\p{M}\p{N}_]*|कैंस[ि]?ल|केंसेल|क्लियर|खाली|बंद|रद्द|रहने\s+द(?:ो|े|ीजिए)|नहीं?\s+चाहिए|ऑर्डर\s+मत|हटा[\p{L}\p{M}\p{N}_]*|निकाल[\p{L}\p{M}\p{N}_]*|रोक[\p{L}\p{M}\p{N}_]*|छोड़[\p{L}\p{M}\p{N}_]*|मत\s+(?:भेज|ऑर्डर|कर|मंगा|ला)[\p{L}\p{M}\p{N}_]*)(?:$|[^a-z\u{0900}-\u{0d7f}])",
     )
     .expect("valid CLEAR_WORDS regex")
 });
@@ -380,23 +380,14 @@ fn sleep_backoff(initial: Duration, attempt: usize) {
 
 pub(crate) fn send_with_retries(
     http: &dyn HttpClient,
-    req: HttpRequest,
+    req: &HttpRequest,
     attempts: usize,
     initial_backoff: Duration,
 ) -> Result<HttpResponse, IntentError> {
     let max_attempts = attempts.max(1);
-    let mut pending = Some(req);
     for attempt in 0..max_attempts {
         let is_last = attempt + 1 == max_attempts;
-        let attempt_req = if is_last {
-            pending.take().expect("request available on final attempt")
-        } else {
-            pending
-                .as_ref()
-                .expect("request available for retry")
-                .clone()
-        };
-        match http.send_limited(attempt_req, MAX_RESPONSE_BYTES) {
+        match http.send_limited(req, MAX_RESPONSE_BYTES) {
             Ok(resp) => {
                 if resp.body.len() > MAX_RESPONSE_BYTES {
                     return Err(IntentError::InvalidReply(format!(
@@ -447,7 +438,7 @@ pub(crate) fn check_model(
         body: None,
         timeout,
     };
-    send_with_retries(http, req, attempts, initial_backoff)?;
+    send_with_retries(http, &req, attempts, initial_backoff)?;
     Ok(())
 }
 
@@ -628,7 +619,7 @@ impl IntentReader for GeminiReader {
             body: Some(serde_json::to_vec(&payload)?),
             timeout: Duration::from_secs(READER_TIMEOUT_SECS),
         };
-        let resp = send_with_retries(self.http.as_ref(), req, READER_ATTEMPTS, self.retry_delay)?;
+        let resp = send_with_retries(self.http.as_ref(), &req, READER_ATTEMPTS, self.retry_delay)?;
         let outer: Value = serde_json::from_slice(&resp.body)?;
         let candidate = outer
             .get("candidates")
@@ -721,7 +712,7 @@ impl GeminiDecider {
             timeout: Duration::from_secs_f64(DECISION_TIMEOUT_SECS),
         };
         // Fail-safe optional calls must never retry and stall the single worker thread.
-        let resp = send_with_retries(self.http.as_ref(), req, DECISION_ATTEMPTS, Duration::ZERO)?;
+        let resp = send_with_retries(self.http.as_ref(), &req, DECISION_ATTEMPTS, Duration::ZERO)?;
         let outer: Value = serde_json::from_slice(&resp.body)?;
         let answers = outer
             .get("answers")
