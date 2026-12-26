@@ -53,13 +53,34 @@ case "${1:?command}" in
     ;;
   deploy)
     export APP_IMAGE="${2:?image}"
-    echo "APP_IMAGE=$APP_IMAGE" > .image  # so later commands (and reboots) use the same image
+    [ ! -f compose.yaml ] || cp -p compose.yaml compose.yaml.previous
+    [ ! -f .image ] || cp -p .image .image.previous
+    [ ! -f compose.yaml.next ] || mv -f compose.yaml.next compose.yaml
+    printf 'APP_IMAGE=%s\n' "$APP_IMAGE" > .image  # so later commands (and reboots) use the same image
+
+    rollback() {
+      trap - EXIT
+      set +e
+      echo "deploy failed; restoring previous release" >&2
+      if [ -f compose.yaml.previous ] && [ -f .image.previous ]; then
+        mv -f compose.yaml.previous compose.yaml
+        mv -f .image.previous .image
+        compose up -d --no-build --remove-orphans
+        wait_healthy
+      fi
+      exit 1
+    }
+    trap rollback EXIT
+
     compose pull -q
     docker logout ghcr.io >/dev/null 2>&1 || true  # drop short-lived CI token before the long stop/health wait
     moving
-    compose up -d --remove-orphans  # the old bot finishes its jobs first: stop_grace_period
+    compose up -d --no-build --remove-orphans  # the old bot finishes its jobs first: stop_grace_period
     wait_healthy
-    docker image prune -f --filter "label=org.opencontainers.image.source=https://github.com/pungoyal/pantry" >/dev/null
+    trap - EXIT
+    rm -f compose.yaml.previous .image.previous
+    # -a: short-SHA tags are not dangling, so `prune -f` alone never removes older releases.
+    docker image prune -af --filter "label=org.opencontainers.image.source=https://github.com/pungoyal/pantry" >/dev/null
     ;;
   check)
     in_bot pantry check
