@@ -144,11 +144,31 @@ fn household_mut<'a>(
         .as_object_mut()
 }
 
+enum LeaveCleanup {
+    None,
+    RemoveSession(PathBuf),
+    RemoveDir(PathBuf),
+}
+
+impl LeaveCleanup {
+    fn run(self) {
+        match self {
+            LeaveCleanup::None => {}
+            LeaveCleanup::RemoveSession(dir) => remove_session_locked(&dir),
+            LeaveCleanup::RemoveDir(dir) => {
+                remove_session_locked(&dir);
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+    }
+}
+
 /// An owner hands over to another member, without their shop login; the last one out deletes it all.
-fn leave_inner(root: &Path, data: &mut Map<String, Value>, uid: i64) {
+/// Returns deferred filesystem cleanup to run after `store::LOCK` is released (avoiding ABBA with `session.lock`).
+fn leave_inner(root: &Path, data: &mut Map<String, Value>, uid: i64) -> LeaveCleanup {
     let uid_key = uid.to_string();
     let Some(hid) = user_household(data, &uid_key).map(str::to_string) else {
-        return;
+        return LeaveCleanup::None;
     };
 
     if let Some(user) = user_mut(data, &uid_key) {
@@ -172,17 +192,21 @@ fn leave_inner(root: &Path, data: &mut Map<String, Value>, uid: i64) {
             invs.retain(|_, i| i.get("household").and_then(Value::as_str) != Some(hid.as_str()));
         }
         if is_valid_hid(&hid) {
-            let dir = root.join(&hid);
-            remove_session_locked(&dir);
-            let _ = fs::remove_dir_all(&dir);
+            LeaveCleanup::RemoveDir(root.join(&hid))
+        } else {
+            LeaveCleanup::None
         }
     } else if household_owner(data, &hid) == Some(uid) {
         if let Some(hh) = household_mut(data, &hid) {
             hh.insert("owner".to_string(), json!(others[0]));
         }
         if is_valid_hid(&hid) {
-            remove_session_locked(&root.join(&hid));
+            LeaveCleanup::RemoveSession(root.join(&hid))
+        } else {
+            LeaveCleanup::None
         }
+    } else {
+        LeaveCleanup::None
     }
 }
 
@@ -413,7 +437,7 @@ impl Accounts {
         session: &Path,
     ) -> Household {
         let uid_key = uid.to_string();
-        self.edit(|data| {
+        let (hh, cleanup) = self.edit(|data| {
             let existing_hid = {
                 let users = data
                     .get_mut("users")
@@ -436,10 +460,11 @@ impl Accounts {
                 .as_deref()
                 .is_some_and(|hid| household_owner(data, hid) == Some(uid));
 
+            let mut cleanup = LeaveCleanup::None;
             let hid = if owns_existing {
                 existing_hid.unwrap()
             } else {
-                leave_inner(&self.root, data, uid);
+                cleanup = leave_inner(&self.root, data, uid);
                 let new_hid = hex::encode(rand::random::<[u8; 4]>());
                 if let Some(user) = user_mut(data, &uid_key) {
                     user.insert("household".to_string(), Value::String(new_hid.clone()));
@@ -463,9 +488,14 @@ impl Accounts {
             create_private_dir(&dir).expect("failed to create household dir");
             fs::rename(session, dir.join("session.json")).expect("failed to install session");
 
-            self.household_from(data, Some(&hid))
-                .expect("connected household must exist")
-        })
+            (
+                self.household_from(data, Some(&hid))
+                    .expect("connected household must exist"),
+                cleanup,
+            )
+        });
+        cleanup.run();
+        hh
     }
 
     pub fn update(&self, hid: &str, settings: HouseholdUpdate) {
@@ -575,7 +605,7 @@ impl Accounts {
             }
         }
         let uid_key = uid.to_string();
-        self.edit(|data| {
+        let joined = self.edit(|data| {
             let invite = data
                 .get_mut("invites")
                 .and_then(Value::as_object_mut)
@@ -593,7 +623,9 @@ impl Accounts {
                 return None;
             }
             if user_household(data, &uid_key) == Some(hid.as_str()) {
-                return self.household_from(data, Some(&hid));
+                return self
+                    .household_from(data, Some(&hid))
+                    .map(|hh| (hh, LeaveCleanup::None));
             }
             let was_approved = uid == self.admin
                 || data
@@ -601,7 +633,7 @@ impl Accounts {
                     .and_then(Value::as_object)
                     .and_then(|u| u.get(&uid_key))
                     .is_some_and(user_is_approved);
-            leave_inner(&self.root, data, uid);
+            let cleanup = leave_inner(&self.root, data, uid);
             if let Some(users) = data.get_mut("users").and_then(Value::as_object_mut) {
                 users.insert(
                     uid_key,
@@ -609,15 +641,25 @@ impl Accounts {
                 );
             }
             self.household_from(data, Some(&hid))
-        })
+                .map(|hh| (hh, cleanup))
+        });
+        if let Some((hh, cleanup)) = joined {
+            cleanup.run();
+            Some(hh)
+        } else {
+            None
+        }
     }
 
     pub fn leave(&self, uid: i64, hid: &str) {
         let uid_key = uid.to_string();
-        self.edit(|data| {
+        let cleanup = self.edit(|data| {
             if user_household(data, &uid_key) == Some(hid) {
-                leave_inner(&self.root, data, uid);
+                leave_inner(&self.root, data, uid)
+            } else {
+                LeaveCleanup::None
             }
         });
+        cleanup.run();
     }
 }

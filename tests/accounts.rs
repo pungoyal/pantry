@@ -426,6 +426,8 @@ fn household_dir_permissions_invalid_hid_and_session_lock() {
     });
     barrier.wait();
     thread::sleep(StdDuration::from_millis(80));
+    // While holding session.lock, store::write (acquiring store::LOCK) must NOT deadlock with leave().
+    store::write(&hh.state_file(), &json!({"renewed": true})).unwrap();
     assert!(hh.state_file().exists());
     FileExt::unlock(&lock_file).unwrap();
     drop(lock_file);

@@ -2120,8 +2120,8 @@ impl BotInner {
         mut checks: Vec<Check>,
         skip_past: &HashSet<String>,
     ) -> Result<(), JobError> {
-        let when = if r.now && hh.place_orders {
-            "now"
+        let when = if r.now {
+            if hh.place_orders { "now" } else { "hold" }
         } else if r.add.is_empty() {
             "change"
         } else {
@@ -2858,8 +2858,12 @@ impl BotInner {
         if picking.when == "save" && picked.is_empty() && picking.changed.is_empty() {
             return Ok(());
         }
-        if picking.when == "change" && picked.is_empty() && !picking.changed.is_empty() {
-            self.show_basket(chat_id, hh);
+        if picking.when == "change" && picked.is_empty() {
+            if !picking.changed.is_empty() || !hh.ledger().basket().is_empty() {
+                self.show_basket(chat_id, hh);
+            } else {
+                self.tell(chat_id, "Nothing left to order.");
+            }
             return Ok(());
         }
         let when = if picking.when == "now" && !hh.place_orders {
@@ -3526,7 +3530,16 @@ impl BotInner {
         let now = self.accounts.get(&old.id);
         let mut dirty = false;
         if now.is_none() {
-            self.unhold(old, None);
+            let removed_hold = {
+                let mut st = self.lock_state();
+                if st.hold_by.remove(&old.id).is_some() {
+                    dirty = true;
+                }
+                st.holds.remove(&old.id)
+            };
+            if let Some(handle) = removed_hold {
+                handle.cancel();
+            }
             if self.purge_household_picking(&old.id) {
                 dirty = true;
             }

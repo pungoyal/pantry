@@ -414,7 +414,7 @@ pub fn order(
         out.logged_problems.push(msg);
         return Ok(out);
     }
-    if when == "hold" || (when == "due" && !hh.place_orders) {
+    if when != "now" && (when != "due" || !hh.place_orders) {
         out.estimated = true;
         let (_, item_total, unpriced) = priced(hh);
         out.item_total = item_total;

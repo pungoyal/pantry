@@ -4763,3 +4763,79 @@ fn remove_checks_membership_and_group_hold_pauses_when_initiator_leaves() {
     );
     assert!(placed(&hh).is_empty());
 }
+
+#[test]
+fn skipping_unusual_change_never_places_and_change_now_with_ordering_off_offers_button() {
+    for place_orders in [false, true] {
+        let h = Harness::new();
+        let hh = h.connect_shop();
+        h.bot.accounts().update(
+            &hh.id,
+            HouseholdUpdate {
+                place_orders: Some(place_orders),
+                ..Default::default()
+            },
+        );
+        hh.ledger().set_basket(&[("bread".into(), Qty::Packs(2))]);
+        h.read.set_request(Request {
+            change: vec![("bread".into(), Qty::Packs(30))],
+            ..Default::default()
+        });
+        h.bot.on_message(&message("make it 30 bread", NEW));
+        h.press("❓ bread ×30? That's a lot for a first order.", "Skip");
+        h.sent("🧺 Your basket", NEW, "Bread ×2");
+        h.bot.wait_idle();
+        assert_eq!(h.shop.state.lock().unwrap().opened, 0);
+        assert!(placed(&hh).is_empty());
+        assert_eq!(hh.ledger().basket(), vec![("bread".into(), Qty::Packs(2))]);
+    }
+
+    // "make it 30 bread now" with /ordering off downgrades to hold and shows Ordering is off + button.
+    let h = Harness::new();
+    let hh = h.connect_shop();
+    h.bot.accounts().update(
+        &hh.id,
+        HouseholdUpdate {
+            place_orders: Some(false),
+            ..Default::default()
+        },
+    );
+    hh.ledger().set_basket(&[("bread".into(), Qty::Packs(2))]);
+    h.read.set_request(Request {
+        change: vec![("bread".into(), Qty::Packs(30))],
+        now: true,
+        ..Default::default()
+    });
+    h.bot.on_message(&message("make it 30 bread now", NEW));
+    h.press("❓ bread ×30? That's a lot for a first order.", "Yes, ×30");
+    let msg = h.sent("🧺 Your basket", NEW, "Ordering is off");
+    h.bot.wait_idle();
+    assert!(msg.contains("Bread ×30"));
+    assert!(hh.ledger().offer().is_some());
+    assert_eq!(h.shop.state.lock().unwrap().opened, 0);
+    assert!(placed(&hh).is_empty());
+}
+
+#[test]
+fn leaving_last_member_with_active_hold_does_not_resurrect_household_dir() {
+    let h = Harness::new();
+    let hh = h.connect_shop();
+    h.bot.on_message(&message("2 bread", NEW));
+    h.said("⏳ I'll order this", NEW);
+    h.bot.wait_idle();
+    assert!(h.bot.has_hold(&hh.id));
+    assert!(hh.dir.exists());
+
+    h.bot.on_message(&message("/leave yes", NEW));
+    h.said("You no longer order with that account.", NEW);
+    h.bot.wait_idle();
+    assert!(!h.bot.has_hold(&hh.id));
+    assert!(!hh.dir.exists());
+    assert!(
+        store::read_map(h.bot.saved_path())["hold_by"]
+            .as_object()
+            .unwrap()
+            .get(&hh.id)
+            .is_none()
+    );
+}

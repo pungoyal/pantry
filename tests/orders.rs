@@ -1111,3 +1111,18 @@ fn order_keeps_unredacted_problem_for_user_and_redacted_for_logs() {
     );
     assert_eq!(out.logged_problems, vec!["the shop refused the request"]);
 }
+
+#[test]
+fn order_fails_closed_for_non_placement_when_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, hh) = setup_household(dir.path());
+    let shop = MockShopFactory::default();
+    for when in ["change", "save", "unexpected"] {
+        let out = order(&hh, &[("bread".into(), Qty::Packs(2))], when, &shop).unwrap();
+        assert!(!out.placed);
+        assert!(out.estimated);
+        assert_eq!(shop.state().opened, 0);
+        assert_eq!(shop.state().orders, 0);
+        hh.ledger().set_basket(&[]);
+    }
+}
