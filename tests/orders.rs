@@ -1089,3 +1089,40 @@ fn order_cart_problems_block_keep_basket_and_still_reprice() {
     assert_eq!(hh.ledger().basket(), vec![("bread".into(), Qty::Packs(2))]);
     assert_eq!(shop.state().orders, 0);
 }
+
+#[test]
+fn order_keeps_unredacted_problem_for_user_and_redacted_for_logs() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, hh) = setup_household(dir.path());
+    let shop = MockShopFactory::default();
+    shop.state().place_hook = Some(Box::new(|_, _| {
+        Err(ShopError::with_logged(
+            "the shop said: Flat 42B Secret Street is not serviceable",
+            "the shop refused the request",
+        ))
+    }));
+    shop.state().confirm_hook = Some(Box::new(|_| false));
+
+    let out = order(&hh, &[("bread".into(), Qty::Packs(2))], "now", &shop).unwrap();
+    assert_eq!(out.result(), "unconfirmed");
+    assert_eq!(
+        out.problems,
+        vec!["the shop said: Flat 42B Secret Street is not serviceable"]
+    );
+    assert_eq!(out.logged_problems, vec!["the shop refused the request"]);
+}
+
+#[test]
+fn order_fails_closed_for_non_placement_when_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, hh) = setup_household(dir.path());
+    let shop = MockShopFactory::default();
+    for when in ["change", "save", "unexpected"] {
+        let out = order(&hh, &[("bread".into(), Qty::Packs(2))], when, &shop).unwrap();
+        assert!(!out.placed);
+        assert!(out.estimated);
+        assert_eq!(shop.state().opened, 0);
+        assert_eq!(shop.state().orders, 0);
+        hh.ledger().set_basket(&[]);
+    }
+}

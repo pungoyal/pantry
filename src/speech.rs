@@ -250,7 +250,6 @@ impl Transcribe for GeminiTranscriber {
             self.retry_delay,
         )
         .map_err(map_http_err)?;
-        drop(req);
         let outer: Value = serde_json::from_slice(&resp.body)?;
         let text = match outer
             .get("candidates")

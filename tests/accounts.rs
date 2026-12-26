@@ -1,8 +1,14 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Barrier};
+use std::thread;
+use std::time::{Duration as StdDuration, Instant};
 
 use chrono::{Duration, Local};
-use pantry::accounts::{Accounts, HouseholdUpdate, INVITE_LETTERS};
+use fs4::FileExt;
+use pantry::accounts::{
+    Accounts, HouseholdUpdate, INVITE_LEN, INVITE_LETTERS, MAX_INVITES_PER_HOUSEHOLD,
+};
 use pantry::catalog::Qty;
 use pantry::store;
 use serde_json::{Map, Value, json};
@@ -80,7 +86,7 @@ fn invite_is_single_use_and_expires() {
         &login(dir.path(), "s.json"),
     );
     let code = accounts.invite(&hh.id);
-    assert_eq!(code.len(), 6);
+    assert_eq!(code.len(), INVITE_LEN);
     assert!(code.chars().all(|c| INVITE_LETTERS.contains(c)));
     assert!(!accounts.allowed(RAVI));
 
@@ -276,4 +282,161 @@ fn legacy_household_missing_fields_merges_defaults() {
     assert_eq!(hh.min_order, 100.0);
     assert!(hh.place_orders);
     assert_eq!(hh.members, vec![ASHA]);
+    assert!(accounts.is_approved(ASHA));
+    assert!(accounts.allowed(ASHA));
+}
+
+#[test]
+fn invalid_invite_does_not_rewrite_households_json() {
+    use std::os::unix::fs::MetadataExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let accounts = Accounts::new(dir.path(), ADMIN);
+    assert_eq!(accounts.join(RAVI, "Ravi", "NOSUCHCODE12"), None);
+    assert!(!accounts.path.exists());
+
+    let _hh = accounts.connect(
+        ASHA,
+        "Asha",
+        "addr-home",
+        "Home: 12B",
+        &login(dir.path(), "s.json"),
+    );
+    let ino_before = fs::metadata(&accounts.path).unwrap().ino();
+    assert_eq!(accounts.join(RAVI, "Ravi", "NOSUCHCODE12"), None);
+    let ino_after = fs::metadata(&accounts.path).unwrap().ino();
+    assert_eq!(ino_before, ino_after);
+}
+
+#[test]
+fn invite_caps_live_codes_per_household() {
+    let dir = tempfile::tempdir().unwrap();
+    let accounts = Accounts::new(dir.path(), ADMIN);
+    let hh = accounts.connect(
+        ASHA,
+        "Asha",
+        "addr-home",
+        "Home: 12B",
+        &login(dir.path(), "s.json"),
+    );
+    let mut codes = Vec::new();
+    for _ in 0..(MAX_INVITES_PER_HOUSEHOLD + 2) {
+        codes.push(accounts.invite(&hh.id));
+    }
+    assert_eq!(accounts.invited(&codes[0]), None);
+    assert_eq!(accounts.invited(&codes[1]), None);
+    for code in &codes[2..] {
+        assert_eq!(accounts.invited(code).as_deref(), Some(hh.id.as_str()));
+    }
+}
+
+#[test]
+fn guest_cannot_setup_standalone_and_loses_access_on_leave() {
+    let dir = tempfile::tempdir().unwrap();
+    let accounts = Accounts::new(dir.path(), ADMIN);
+    let hh = accounts.connect(
+        ASHA,
+        "Asha",
+        "addr-home",
+        "Home: 12B",
+        &login(dir.path(), "s.json"),
+    );
+    let code = accounts.invite(&hh.id);
+    accounts.join(RAVI, "Ravi", &code).unwrap();
+
+    assert!(accounts.allowed(RAVI));
+    assert!(!accounts.is_approved(RAVI));
+    assert!(!accounts.can_setup(RAVI));
+    assert!(accounts.people().contains(&RAVI));
+
+    // Leaving revokes access while keeping the display name for owner notices.
+    accounts.leave(RAVI, &hh.id);
+    assert!(!accounts.allowed(RAVI));
+    assert!(!accounts.can_setup(RAVI));
+    assert_eq!(accounts.name(RAVI), "Ravi");
+    assert!(!accounts.people().contains(&RAVI));
+
+    // Handover makes the guest owner so they may reconnect the handed-over household,
+    // but leaving as last member revokes access again.
+    let code2 = accounts.invite(&hh.id);
+    accounts.join(RAVI, "Ravi", &code2).unwrap();
+    accounts.leave(ASHA, &hh.id);
+    assert!(accounts.allowed(ASHA));
+    assert!(accounts.can_setup(ASHA));
+    assert!(accounts.can_setup(RAVI));
+
+    accounts.leave(RAVI, &hh.id);
+    assert!(!accounts.allowed(RAVI));
+    assert!(!accounts.can_setup(RAVI));
+}
+
+#[test]
+fn household_dir_permissions_invalid_hid_and_session_lock() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let accounts = Accounts::new(dir.path(), ADMIN);
+    let hh = accounts.connect(
+        ASHA,
+        "Asha",
+        "addr-home",
+        "Home: 12B",
+        &login(dir.path(), "s.json"),
+    );
+    assert_eq!(
+        fs::metadata(&accounts.root).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::metadata(&hh.dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+
+    // Non-hex / path-traversal household ids are ignored.
+    let mut raw = store::read_map(&accounts.path);
+    raw["households"]
+        .as_object_mut()
+        .unwrap()
+        .insert("../escape".to_string(), json!({"owner": MEERA}));
+    store::write(&accounts.path, &Value::Object(raw)).unwrap();
+    assert_eq!(accounts.get("../escape"), None);
+    assert!(accounts.all().iter().all(|h| h.id != "../escape"));
+
+    // Owner departure acquires session.lock (0o600) around deleting session.json.
+    let code = accounts.invite(&hh.id);
+    accounts.join(RAVI, "Ravi", &code).unwrap();
+    let lock_path = hh.dir.join("session.lock");
+    let lock_file = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    FileExt::lock(&lock_file).unwrap();
+
+    let barrier = Arc::new(Barrier::new(2));
+    let b = Arc::clone(&barrier);
+    let acc_clone = accounts.clone();
+    let hid = hh.id.clone();
+    let started = Instant::now();
+    let handle = thread::spawn(move || {
+        b.wait();
+        acc_clone.leave(ASHA, &hid);
+        started.elapsed()
+    });
+    barrier.wait();
+    thread::sleep(StdDuration::from_millis(80));
+    // While holding session.lock, store::write (acquiring store::LOCK) must NOT deadlock with leave().
+    store::write(&hh.state_file(), &json!({"renewed": true})).unwrap();
+    assert!(hh.state_file().exists());
+    FileExt::unlock(&lock_file).unwrap();
+    drop(lock_file);
+
+    let elapsed = handle.join().unwrap();
+    assert!(elapsed >= StdDuration::from_millis(60));
+    assert!(!hh.state_file().exists());
+    assert_eq!(
+        fs::metadata(&lock_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
 }

@@ -13,7 +13,7 @@ use tracing_subscriber::layer::{Context, Layer};
 use tracing_subscriber::prelude::*;
 
 use pantry::http::{HttpClient, HttpError, HttpMethod, HttpRequest, HttpResponse};
-use pantry::intent::GEMINI_API_BASE;
+use pantry::intent::{GEMINI_API_BASE, MAX_RESPONSE_BYTES};
 use pantry::speech::{
     GeminiTranscriber, MAX_AUDIO_BYTES, MAX_VOCAB_ITEMS, MODEL, SpeechError, TRANSCRIBE_ATTEMPTS,
     Transcribe, audio_mime_type, build_vocabulary, check_with_retry_delay,
@@ -38,8 +38,8 @@ impl MockHttp {
 }
 
 impl HttpClient for MockHttp {
-    fn send(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
-        self.requests.lock().unwrap().push(req);
+    fn send(&self, req: &HttpRequest) -> Result<HttpResponse, HttpError> {
+        self.requests.lock().unwrap().push(req.clone());
         self.responses
             .lock()
             .unwrap()
@@ -370,5 +370,88 @@ fn logs_and_errors_never_contain_transcript_or_api_key() {
     assert!(
         !err.to_string().contains(api_key),
         "leaked key in error: {err}"
+    );
+}
+
+#[test]
+fn transcribe_uses_send_limited_and_rejects_oversized_response_without_retry() {
+    struct LimitedMock {
+        limits: Mutex<Vec<usize>>,
+        responses: Mutex<VecDeque<Result<HttpResponse, HttpError>>>,
+    }
+    impl HttpClient for LimitedMock {
+        fn send(&self, _req: &HttpRequest) -> Result<HttpResponse, HttpError> {
+            panic!("expected send_limited, not unbounded send");
+        }
+        fn send_limited(
+            &self,
+            _req: &HttpRequest,
+            max_bytes: usize,
+        ) -> Result<HttpResponse, HttpError> {
+            self.limits.lock().unwrap().push(max_bytes);
+            self.responses.lock().unwrap().pop_front().unwrap()
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let audio = dir.path().join("voice.oga");
+    fs::write(&audio, b"voice-bytes").unwrap();
+
+    let http = Arc::new(LimitedMock {
+        limits: Mutex::new(Vec::new()),
+        responses: Mutex::new(
+            vec![Ok(HttpResponse {
+                status: 200,
+                headers: HashMap::new(),
+                body: vec![b'a'; MAX_RESPONSE_BYTES + 1],
+            })]
+            .into(),
+        ),
+    });
+    let transcriber =
+        GeminiTranscriber::with_http("k", http.clone()).with_retry_delay(Duration::ZERO);
+    let err = transcriber.transcribe(&audio, &[]).unwrap_err();
+    assert!(matches!(err, SpeechError::InvalidReply(_)), "got {err:?}");
+    assert_eq!(*http.limits.lock().unwrap(), vec![MAX_RESPONSE_BYTES]);
+}
+
+#[test]
+fn transcribe_reuses_same_body_buffer_without_cloning_across_retries() {
+    struct PtrTrackingHttp {
+        body_ptrs: Mutex<Vec<usize>>,
+        responses: Mutex<VecDeque<Result<HttpResponse, HttpError>>>,
+    }
+    impl HttpClient for PtrTrackingHttp {
+        fn send(&self, req: &HttpRequest) -> Result<HttpResponse, HttpError> {
+            let ptr = req.body.as_deref().expect("audio payload").as_ptr() as usize;
+            self.body_ptrs.lock().unwrap().push(ptr);
+            self.responses.lock().unwrap().pop_front().unwrap()
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let audio = dir.path().join("voice.oga");
+    fs::write(&audio, b"OggS-audio-data").unwrap();
+
+    let http = Arc::new(PtrTrackingHttp {
+        body_ptrs: Mutex::new(Vec::new()),
+        responses: Mutex::new(
+            vec![
+                json_resp(503, json!({"error": "busy"})),
+                ok_transcript(json!([{ "text": "2 milk" }])),
+            ]
+            .into(),
+        ),
+    });
+    let transcriber =
+        GeminiTranscriber::with_http("k", http.clone()).with_retry_delay(Duration::ZERO);
+    let text = transcriber.transcribe(&audio, &[]).unwrap();
+    assert_eq!(text, "2 milk");
+
+    let ptrs = http.body_ptrs.lock().unwrap();
+    assert_eq!(ptrs.len(), 2);
+    assert_eq!(
+        ptrs[0], ptrs[1],
+        "request body must be borrowed, not cloned"
     );
 }

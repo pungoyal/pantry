@@ -23,6 +23,7 @@ pub struct Outcome {
     pub unavailable: IndexMap<String, String>,
     pub questions: IndexMap<String, String>,
     pub problems: Vec<String>,
+    pub logged_problems: Vec<String>,
     pub item_total: f64,
     pub waiting: bool,
     pub held: bool,
@@ -34,6 +35,11 @@ pub struct Outcome {
 }
 
 impl Outcome {
+    fn push_problem(&mut self, msg: String) {
+        self.problems.push(msg.clone());
+        self.logged_problems.push(msg);
+    }
+
     pub fn result(&self) -> &'static str {
         if self.placed {
             "placed"
@@ -408,19 +414,19 @@ pub fn order(
 
     if limits.budget <= 0.0 {
         out.over_limit = true;
-        out.problems.push(format!(
+        out.push_problem(format!(
             "today's limit of ₹{} is used up",
             fmt_g(hh.daily_cap)
         ));
         return Ok(out);
     }
-    if when == "hold" || (when == "due" && !hh.place_orders) {
+    if when != "now" && (when != "due" || !hh.place_orders) {
         out.estimated = true;
         let (_, item_total, unpriced) = priced(hh);
         out.item_total = item_total;
         if let Some(over) = limits.over(out.item_total) {
             out.over_limit = true;
-            out.problems.push(over);
+            out.push_problem(over);
         } else if !hh.place_orders {
             out.asking_first = true;
         } else {
@@ -472,8 +478,7 @@ pub fn order(
         .cloned()
         .collect();
     if expected.is_empty() {
-        out.problems
-            .push("none of the items can be added right now".to_string());
+        out.push_problem("none of the items can be added right now".to_string());
         return Ok(out);
     }
 
@@ -508,6 +513,7 @@ pub fn order(
     }
 
     out.total = cart.total;
+    out.logged_problems = cart.problems.clone();
     out.problems = cart.problems;
     out.item_total = cart.item_total;
     out.cod = cart.cod;
@@ -529,17 +535,18 @@ pub fn order(
     ledger.set_basket(&kept); // never ordered twice, even if the outcome is unclear
     tracing::info!(total = cart.total, cod = cart.cod, "attempt recorded");
 
-    let mut stopped: Option<String> = None;
+    let mut stopped: Option<(String, String)> = None;
     let mut placed: Option<String> = None;
     match catch_unwind(AssertUnwindSafe(|| z.place(&limits, cart.cod))) {
         Ok(Ok(id)) => placed = id,
         Ok(Err(e)) => {
             tracing::warn!(error = %e.logged, "placing interrupted");
-            stopped = Some(e.text);
+            stopped = Some((e.text, e.logged));
         }
         Err(_) => {
             tracing::warn!("placing interrupted");
-            stopped = Some("the shop stopped answering while placing it".to_string());
+            let msg = "the shop stopped answering while placing it".to_string();
+            stopped = Some((msg.clone(), msg));
         }
     }
 
@@ -552,10 +559,11 @@ pub fn order(
     }
 
     out.unconfirmed = !out.placed;
-    if let Some(reason) = stopped
+    if let Some((reason, logged_reason)) = stopped
         && out.unconfirmed
     {
         out.problems.push(reason);
+        out.logged_problems.push(logged_reason);
     }
     ledger.finish(&attempt, if out.placed { "placed" } else { "unknown" });
     Ok(out)

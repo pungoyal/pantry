@@ -2,14 +2,16 @@
 
 use std::fmt;
 use std::io::Write;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
-use url::{Url, form_urlencoded};
+use url::{Host, Url, form_urlencoded};
 
-use crate::http::{HttpClient, HttpMethod, HttpRequest};
+use crate::http::{HttpClient, HttpMethod, HttpRequest, MAX_API_BODY_BYTES, is_public_ip};
+use crate::speech::MAX_AUDIO_BYTES;
 
 /// Default HTTP timeout for Telegram Bot API calls (seconds).
 pub const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(40);
@@ -146,8 +148,11 @@ impl Telegram {
         // Never let the token-bearing URL or transport error detail reach errors or logs.
         let resp = self
             .http
-            .send(req)
+            .send_limited(&req, MAX_API_BODY_BYTES)
             .map_err(|e| TelegramError(format!("{method}: {}", e.kind)))?;
+        if resp.body.len() > MAX_API_BODY_BYTES {
+            return Err(TelegramError(format!("{method}: ResponseTooLarge")));
+        }
 
         if !(200..300).contains(&resp.status) {
             if let Some(desc) = serde_json::from_slice::<Value>(&resp.body)
@@ -215,7 +220,7 @@ impl Telegram {
             body: None,
             timeout: PHOTO_PREFETCH_TIMEOUT,
         };
-        let resp = self.http.send_limited(req, MAX_PHOTO_BYTES).ok()?;
+        let resp = self.http.send_limited(&req, MAX_PHOTO_BYTES).ok()?;
         if resp.status != 200 || resp.body.is_empty() || resp.body.len() > MAX_PHOTO_BYTES {
             return None;
         }
@@ -229,9 +234,31 @@ impl Telegram {
     }
 }
 
+pub fn is_safe_photo_url(url: &str) -> bool {
+    parse_https_url(url).is_some()
+}
+
 fn parse_https_url(raw: &str) -> Option<Url> {
     let parsed = Url::parse(raw).ok()?;
-    (parsed.scheme() == "https" && parsed.host_str().is_some()).then_some(parsed)
+    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    match parsed.host()? {
+        Host::Ipv4(ip) => is_public_ip(IpAddr::V4(ip)).then_some(parsed),
+        Host::Ipv6(ip) => is_public_ip(IpAddr::V6(ip)).then_some(parsed),
+        Host::Domain(domain) => {
+            let host = domain.trim_end_matches('.').to_ascii_lowercase();
+            let is_local = host.is_empty()
+                || !host.contains('.')
+                || host == "localhost"
+                || host.ends_with(".localhost")
+                || host.ends_with(".local")
+                || host.ends_with(".internal")
+                || host == "home.arpa"
+                || host.ends_with(".home.arpa");
+            (!is_local).then_some(parsed)
+        }
+    }
 }
 
 fn photo_content_type_and_ext(
@@ -405,6 +432,15 @@ impl TelegramApi for Telegram {
         buttons: &[Button],
         entities: Option<&[Value]>,
     ) -> Result<i64, TelegramError> {
+        if !is_safe_photo_url(url) {
+            return self.finish_photo(
+                chat_id,
+                caption,
+                buttons,
+                entities,
+                Err(TelegramError("sendPhoto: unsafe photo URL".to_string())),
+            );
+        }
         let mut params = Map::new();
         params.insert("chat_id".to_string(), json!(chat_id));
         params.insert("photo".to_string(), json!(url));
@@ -531,6 +567,13 @@ impl TelegramApi for Telegram {
             DEFAULT_HTTP_TIMEOUT,
             json!({ "file_id": file_id }),
         )?;
+        if let Some(size) = info.get("file_size").and_then(Value::as_u64)
+            && size > MAX_AUDIO_BYTES as u64
+        {
+            return Err(TelegramError(format!(
+                "download: file too large ({size} bytes)"
+            )));
+        }
         let file_path = info
             .get("file_path")
             .and_then(Value::as_str)
@@ -545,13 +588,16 @@ impl TelegramApi for Telegram {
         };
         let resp = self
             .http
-            .send(req)
+            .send_limited(&req, MAX_AUDIO_BYTES)
             .map_err(|e| TelegramError(format!("download: {}", e.kind)))?;
         if !(200..300).contains(&resp.status) {
             return Err(TelegramError(format!(
                 "download: HTTPError {}",
                 resp.status
             )));
+        }
+        if resp.body.len() > MAX_AUDIO_BYTES {
+            return Err(TelegramError("download: file too large".to_string()));
         }
 
         let suffix = file_suffix(file_path);

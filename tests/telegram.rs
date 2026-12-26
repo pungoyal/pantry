@@ -10,10 +10,13 @@ use tracing_subscriber::layer::{Context, Layer};
 use tracing_subscriber::prelude::*;
 use url::form_urlencoded;
 
-use pantry::http::{HttpClient, HttpError, HttpMethod, HttpRequest, HttpResponse};
+use pantry::http::{
+    HttpClient, HttpError, HttpMethod, HttpRequest, HttpResponse, MAX_API_BODY_BYTES,
+};
+use pantry::speech::MAX_AUDIO_BYTES;
 use pantry::telegram::{
-    MAX_PHOTO_BYTES, PHOTO_PREFETCH_TIMEOUT, PrefetchedPhoto, Telegram, TelegramApi, keyboard,
-    strikethrough,
+    MAX_PHOTO_BYTES, PHOTO_PREFETCH_TIMEOUT, PrefetchedPhoto, Telegram, TelegramApi,
+    is_safe_photo_url, keyboard, strikethrough,
 };
 
 type Handler = Box<dyn Fn(&HttpRequest) -> Result<HttpResponse, HttpError> + Send + Sync>;
@@ -39,9 +42,9 @@ impl MockHttp {
 }
 
 impl HttpClient for MockHttp {
-    fn send(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
-        let resp = (self.handler)(&req);
-        self.requests.lock().unwrap().push(req);
+    fn send(&self, req: &HttpRequest) -> Result<HttpResponse, HttpError> {
+        let resp = (self.handler)(req);
+        self.requests.lock().unwrap().push(req.clone());
         resp
     }
 }
@@ -937,4 +940,147 @@ fn send_photo_bytes_redacts_token_and_falls_back_to_send_message() {
         .to_string();
     assert!(!err.contains(secret), "token leaked in error: {err}");
     assert!(!err.contains("api.telegram.org"), "URL leaked: {err}");
+}
+
+#[test]
+fn is_safe_photo_url_and_prefetch_block_ssrf_targets() {
+    let blocked = [
+        "http://cdn.zeptonow.com/milk.jpg",
+        "file:///etc/passwd",
+        "https://127.0.0.1/a.jpg",
+        "https://[::1]/a.jpg",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://10.0.0.1/a.jpg",
+        "https://172.17.0.1/a.jpg",
+        "https://192.168.1.1/a.jpg",
+        "https://100.64.0.1/a.jpg",
+        "https://[fc00::1]/a.jpg",
+        "https://[fe80::1]/a.jpg",
+        "https://[::ffff:127.0.0.1]/a.jpg",
+        "https://2130706433/a.jpg",
+        "https://localhost/a.jpg",
+        "https://sub.localhost/a.jpg",
+        "https://loki/metrics",
+        "https://grafana.internal/img.png",
+        "https://printer.local/img.png",
+        "https://user:pass@cdn.zeptonow.com/a.jpg",
+    ];
+    for url in blocked {
+        assert!(!is_safe_photo_url(url), "expected unsafe: {url}");
+    }
+    assert!(is_safe_photo_url("https://cdn.zeptonow.com/milk.jpg"));
+    assert!(is_safe_photo_url("https://1.1.1.1/milk.jpg"));
+
+    let http = MockHttp::new(|req| panic!("unsafe URL reached HTTP client: {}", req.url));
+    let tg = Telegram::with_http("tok123", http.clone());
+    let results = tg.prefetch_photos(&blocked);
+    assert_eq!(results.len(), blocked.len());
+    assert!(results.iter().all(Option::is_none));
+    assert!(http.requests().is_empty());
+}
+
+#[test]
+fn send_photo_skips_unsafe_url_and_falls_back_to_send_message() {
+    let http = MockHttp::new(|req| {
+        assert_eq!(
+            method_of(req),
+            "sendMessage",
+            "unsafe URL must not call sendPhoto"
+        );
+        json_ok(json!({ "message_id": 55 }))
+    });
+    let tg = Telegram::with_http("tok123", http.clone());
+    let buttons = vec![("✅ Pick".to_string(), "p1:0:0".to_string())];
+    let id = tg
+        .send_photo(
+            10,
+            "https://169.254.169.254/latest/meta-data/",
+            "Milk",
+            &buttons,
+            None,
+        )
+        .unwrap();
+    assert_eq!(id, 55);
+    assert_eq!(http.requests().len(), 1);
+}
+
+struct LimitRecordingHttp {
+    limits: Mutex<Vec<(String, usize)>>,
+    handler: Handler,
+}
+
+impl HttpClient for LimitRecordingHttp {
+    fn send(&self, _req: &HttpRequest) -> Result<HttpResponse, HttpError> {
+        panic!("expected send_limited rather than unbounded send");
+    }
+
+    fn send_limited(&self, req: &HttpRequest, max_bytes: usize) -> Result<HttpResponse, HttpError> {
+        self.limits
+            .lock()
+            .unwrap()
+            .push((req.url.clone(), max_bytes));
+        (self.handler)(req)
+    }
+}
+
+#[test]
+fn download_checks_file_size_and_uses_send_limited_caps() {
+    // 1. Oversized file_size in getFile is rejected before any file GET.
+    let http_precheck = Arc::new(LimitRecordingHttp {
+        limits: Mutex::new(Vec::new()),
+        handler: Box::new(|req| {
+            assert_eq!(method_of(req), "getFile");
+            json_ok(json!({
+                "file_path": "voice/huge.oga",
+                "file_size": MAX_AUDIO_BYTES as u64 + 1,
+            }))
+        }),
+    });
+    let tg = Telegram::with_http("tok123", http_precheck.clone());
+    let err = tg.download("fid-huge").unwrap_err().to_string();
+    assert!(err.contains("file too large"), "{err}");
+    let limits = http_precheck.limits.lock().unwrap();
+    assert_eq!(limits.len(), 1);
+    assert_eq!(limits[0].1, MAX_API_BODY_BYTES);
+
+    // 2. Oversized streaming download body (when file_size omitted) is rejected with MAX_AUDIO_BYTES cap.
+    let http_stream = Arc::new(LimitRecordingHttp {
+        limits: Mutex::new(Vec::new()),
+        handler: Box::new(|req| {
+            if req.method == HttpMethod::Post {
+                json_ok(json!({ "file_path": "voice/stream.oga" }))
+            } else {
+                Ok(HttpResponse {
+                    status: 200,
+                    headers: HashMap::new(),
+                    body: vec![0u8; MAX_AUDIO_BYTES + 1],
+                })
+            }
+        }),
+    });
+    let tg = Telegram::with_http("tok123", http_stream.clone());
+    let err = tg.download("fid-stream").unwrap_err().to_string();
+    assert!(err.contains("file too large"), "{err}");
+    let limits = http_stream.limits.lock().unwrap();
+    assert_eq!(limits.len(), 2);
+    assert_eq!(limits[0].1, MAX_API_BODY_BYTES);
+    assert_eq!(limits[1].1, MAX_AUDIO_BYTES);
+
+    // 3. Oversized JSON API reply is rejected before JSON decoding.
+    let http_big_api = Arc::new(LimitRecordingHttp {
+        limits: Mutex::new(Vec::new()),
+        handler: Box::new(|_| {
+            Ok(HttpResponse {
+                status: 200,
+                headers: HashMap::new(),
+                body: vec![b' '; MAX_API_BODY_BYTES + 1],
+            })
+        }),
+    });
+    let tg = Telegram::with_http("tok123", http_big_api);
+    let err = tg
+        .call("getMe", Duration::from_secs(5), json!({}))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("ResponseTooLarge"), "{err}");
 }

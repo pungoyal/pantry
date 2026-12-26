@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use pantry::catalog::{
-    Catalog, Choice, PACK, Product, Qty, amount, combine, grouped, is_size, measure, normalize,
-    plan, rupees, shown, strip_quantity,
+    Catalog, Choice, PACK, Product, Qty, add_qty, amount, combine, grouped, is_size, measure,
+    normalize, plan, rupees, shown, strip_quantity,
 };
 use pantry::store;
 use serde_json::json;
@@ -442,4 +442,35 @@ fn helpers_formatting_and_parsing() {
     assert!(!is_size("3 Pcs Sponge Wipe"));
     assert!(!is_size("Onion 1 kg"));
     assert_eq!(strip_quantity("Milk 500 ml Pack"), "Milk   Pack");
+}
+
+#[test]
+fn quantity_math_saturates_or_rejects_overflow_without_wrapping() {
+    let milk = Choice::new(
+        "Amul Cow Milk",
+        vec![Product::new("Amul Cow Milk", "500 ml", "/a/pvid/1")],
+    );
+
+    // Choice::wants saturates positive overflow and rejects negative packs.
+    assert_eq!(
+        milk.wants(&Qty::Packs(i64::MAX)),
+        Some((i64::MAX, "ml".into()))
+    );
+    assert_eq!(milk.wants(&Qty::Packs(-1)), None);
+
+    // measure rejects overflowing multipliers, unparseable huge counts, and out-of-range values.
+    assert_eq!(measure("100000000000 x 500 g x 100000000000"), None);
+    assert_eq!(measure("99999999999999999999999 x 500 g"), None);
+    assert_eq!(measure("999999999999999999999 kg"), None);
+
+    // add_qty saturates pack and amount sums instead of wrapping negative or panicking.
+    assert_eq!(
+        add_qty(Some(&Qty::Packs(i64::MAX)), &Qty::Packs(5)),
+        Qty::Packs(i64::MAX)
+    );
+    let huge_amt = Qty::Amount("5000000000000000 kg".into());
+    match add_qty(Some(&huge_amt), &huge_amt) {
+        Qty::Amount(s) => assert!(!s.starts_with('-') && s.ends_with(" kg"), "got {s}"),
+        other => panic!("expected Qty::Amount, got {other:?}"),
+    }
 }

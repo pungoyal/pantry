@@ -1,9 +1,10 @@
 //! Households: one shop account each, shared by the Telegram users in it.
 
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 
 use chrono::{Duration, Local};
+use fs4::FileExt;
 use serde_json::{Map, Value, json};
 
 use crate::catalog::Catalog;
@@ -13,9 +14,80 @@ use crate::store;
 
 pub const INVITE_VALID_HOURS: i64 = 24;
 pub const INVITE_LETTERS: &str = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+pub const INVITE_LEN: usize = 12;
+pub const MAX_INVITES_PER_HOUSEHOLD: usize = 5;
 pub const DEFAULT_DAILY_CAP: f64 = 1000.0;
 pub const DEFAULT_MIN_ORDER: f64 = 100.0;
 const DEFAULT_PLACE_ORDERS: bool = true;
+
+struct FileLockGuard(File);
+
+impl Drop for FileLockGuard {
+    fn drop(&mut self) {
+        let _ = FileExt::unlock(&self.0);
+    }
+}
+
+fn is_valid_hid(hid: &str) -> bool {
+    !hid.is_empty() && hid.len() <= 32 && hid.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Synchronizes with `ZeptoSession::renew` via `session.lock` before deleting `session.json`.
+fn remove_session_locked(dir: &Path) {
+    if !dir.exists() {
+        return;
+    }
+    let lock_path = dir.join("session.lock");
+    let mut opts = OpenOptions::new();
+    opts.create(true).write(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let _guard = opts.open(&lock_path).ok().and_then(|file| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+        }
+        FileExt::lock(&file).ok().map(|()| FileLockGuard(file))
+    });
+    let _ = fs::remove_file(dir.join("session.json"));
+}
+
+/// Existing `households.json` entries without `"approved"` default to admin-approved.
+fn user_is_approved(user: &Value) -> bool {
+    user.get("approved")
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+}
+
+fn household_exists(data: &Map<String, Value>, hid: &str) -> bool {
+    is_valid_hid(hid)
+        && data
+            .get("households")
+            .and_then(Value::as_object)
+            .is_some_and(|hhs| hhs.contains_key(hid))
+}
+
+fn user_is_active(data: &Map<String, Value>, user: &Value) -> bool {
+    user_is_approved(user)
+        || user
+            .get("household")
+            .and_then(Value::as_str)
+            .is_some_and(|hid| household_exists(data, hid))
+}
 
 const SETTING_KEYS: &[&str] = &[
     "address_id",
@@ -88,11 +160,31 @@ fn household_mut<'a>(
         .as_object_mut()
 }
 
+enum LeaveCleanup {
+    None,
+    RemoveSession(PathBuf),
+    RemoveDir(PathBuf),
+}
+
+impl LeaveCleanup {
+    fn run(self) {
+        match self {
+            LeaveCleanup::None => {}
+            LeaveCleanup::RemoveSession(dir) => remove_session_locked(&dir),
+            LeaveCleanup::RemoveDir(dir) => {
+                remove_session_locked(&dir);
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+    }
+}
+
 /// An owner hands over to another member, without their shop login; the last one out deletes it all.
-fn leave_inner(root: &Path, data: &mut Map<String, Value>, uid: i64) {
+/// Returns deferred filesystem cleanup to run after `store::LOCK` is released (avoiding ABBA with `session.lock`).
+fn leave_inner(root: &Path, data: &mut Map<String, Value>, uid: i64) -> LeaveCleanup {
     let uid_key = uid.to_string();
     let Some(hid) = user_household(data, &uid_key).map(str::to_string) else {
-        return;
+        return LeaveCleanup::None;
     };
 
     if let Some(user) = user_mut(data, &uid_key) {
@@ -115,12 +207,22 @@ fn leave_inner(root: &Path, data: &mut Map<String, Value>, uid: i64) {
         if let Some(invs) = data.get_mut("invites").and_then(Value::as_object_mut) {
             invs.retain(|_, i| i.get("household").and_then(Value::as_str) != Some(hid.as_str()));
         }
-        let _ = fs::remove_dir_all(root.join(&hid));
+        if is_valid_hid(&hid) {
+            LeaveCleanup::RemoveDir(root.join(&hid))
+        } else {
+            LeaveCleanup::None
+        }
     } else if household_owner(data, &hid) == Some(uid) {
         if let Some(hh) = household_mut(data, &hid) {
             hh.insert("owner".to_string(), json!(others[0]));
         }
-        let _ = fs::remove_file(root.join(&hid).join("session.json"));
+        if is_valid_hid(&hid) {
+            LeaveCleanup::RemoveSession(root.join(&hid))
+        } else {
+            LeaveCleanup::None
+        }
+    } else {
+        LeaveCleanup::None
     }
 }
 
@@ -187,6 +289,9 @@ impl Accounts {
 
     fn household_from(&self, data: &Map<String, Value>, hid: Option<&str>) -> Option<Household> {
         let hid = hid?;
+        if !is_valid_hid(hid) {
+            return None;
+        }
         let h = data.get("households")?.as_object()?.get(hid)?.as_object()?;
         let owner = h.get("owner")?.as_i64()?;
         let members: Vec<i64> = data
@@ -227,14 +332,34 @@ impl Accounts {
         })
     }
 
-    pub fn allowed(&self, uid: i64) -> bool {
+    pub fn is_approved(&self, uid: i64) -> bool {
         if uid == self.admin {
             return true;
         }
         self.read()
             .get("users")
             .and_then(Value::as_object)
-            .is_some_and(|u| u.contains_key(&uid.to_string()))
+            .and_then(|u| u.get(&uid.to_string()))
+            .is_some_and(user_is_approved)
+    }
+
+    pub fn allowed(&self, uid: i64) -> bool {
+        if uid == self.admin {
+            return true;
+        }
+        let data = self.read();
+        data.get("users")
+            .and_then(Value::as_object)
+            .and_then(|u| u.get(&uid.to_string()))
+            .is_some_and(|user| user_is_active(&data, user))
+    }
+
+    /// Admin-approved users may create a standalone household; guests may only reconnect one they already own.
+    pub fn can_setup(&self, uid: i64) -> bool {
+        if self.is_approved(uid) {
+            return true;
+        }
+        self.household_of(uid).is_some_and(|hh| hh.owner == uid)
     }
 
     pub fn get(&self, hid: &str) -> Option<Household> {
@@ -261,8 +386,10 @@ impl Accounts {
         let data = self.read();
         let mut out = vec![self.admin];
         if let Some(users) = data.get("users").and_then(Value::as_object) {
-            for u in users.keys() {
-                if let Ok(id) = u.parse::<i64>() {
+            for (u, entry) in users {
+                if user_is_active(&data, entry)
+                    && let Ok(id) = u.parse::<i64>()
+                {
                     out.push(id);
                 }
             }
@@ -285,9 +412,12 @@ impl Accounts {
     pub fn allow(&self, uid: i64) {
         self.edit(|data| {
             if let Some(users) = data.get_mut("users").and_then(Value::as_object_mut) {
-                users
+                let entry = users
                     .entry(uid.to_string())
-                    .or_insert_with(|| json!({"name": "", "household": null}));
+                    .or_insert_with(|| json!({"name": "", "household": null, "approved": true}));
+                if let Some(obj) = entry.as_object_mut() {
+                    obj.insert("approved".to_string(), Value::Bool(true));
+                }
             }
         });
     }
@@ -302,7 +432,7 @@ impl Accounts {
         session: &Path,
     ) -> Household {
         let uid_key = uid.to_string();
-        self.edit(|data| {
+        let (hh, cleanup) = self.edit(|data| {
             let existing_hid = {
                 let users = data
                     .get_mut("users")
@@ -310,7 +440,7 @@ impl Accounts {
                     .unwrap();
                 let user = users
                     .entry(uid_key.clone())
-                    .or_insert_with(|| json!({"name": name, "household": null}))
+                    .or_insert_with(|| json!({"name": name, "household": null, "approved": true}))
                     .as_object_mut()
                     .unwrap();
                 if !name.is_empty() {
@@ -325,10 +455,11 @@ impl Accounts {
                 .as_deref()
                 .is_some_and(|hid| household_owner(data, hid) == Some(uid));
 
+            let mut cleanup = LeaveCleanup::None;
             let hid = if owns_existing {
                 existing_hid.unwrap()
             } else {
-                leave_inner(&self.root, data, uid);
+                cleanup = leave_inner(&self.root, data, uid);
                 let new_hid = hex::encode(rand::random::<[u8; 4]>());
                 if let Some(user) = user_mut(data, &uid_key) {
                     user.insert("household".to_string(), Value::String(new_hid.clone()));
@@ -347,13 +478,19 @@ impl Accounts {
                 hh.insert("address".to_string(), Value::String(address.to_string()));
             }
 
+            create_private_dir(&self.root).expect("failed to create households root");
             let dir = self.root.join(&hid);
-            fs::create_dir_all(&dir).expect("failed to create household dir");
+            create_private_dir(&dir).expect("failed to create household dir");
             fs::rename(session, dir.join("session.json")).expect("failed to install session");
 
-            self.household_from(data, Some(&hid))
-                .expect("connected household must exist")
-        })
+            (
+                self.household_from(data, Some(&hid))
+                    .expect("connected household must exist"),
+                cleanup,
+            )
+        });
+        cleanup.run();
+        hh
     }
 
     pub fn update(&self, hid: &str, settings: HouseholdUpdate) {
@@ -400,7 +537,7 @@ impl Accounts {
     pub fn invite(&self, hid: &str) -> String {
         let letters = INVITE_LETTERS.as_bytes();
         // INVITE_LETTERS has 32 bytes, so masking a uniform byte with 31 is exact.
-        let bytes = rand::random::<[u8; 6]>();
+        let bytes = rand::random::<[u8; INVITE_LEN]>();
         let code: String = bytes
             .iter()
             .map(|b| letters[(b & 31) as usize] as char)
@@ -411,6 +548,17 @@ impl Accounts {
         self.edit(|data| {
             if let Some(invs) = data.get_mut("invites").and_then(Value::as_object_mut) {
                 invs.retain(|_, i| is_live(i));
+                let live_for_hh: Vec<String> = invs
+                    .iter()
+                    .filter(|(_, i)| i.get("household").and_then(Value::as_str) == Some(hid))
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                let drop_count = live_for_hh
+                    .len()
+                    .saturating_sub(MAX_INVITES_PER_HOUSEHOLD - 1);
+                for old in live_for_hh.into_iter().take(drop_count) {
+                    invs.shift_remove(&old);
+                }
                 invs.insert(code.clone(), json!({"household": hid, "expires": expires}));
             }
         });
@@ -434,8 +582,20 @@ impl Accounts {
     /// `None` if the code is unknown, used or expired.
     pub fn join(&self, uid: i64, name: &str, code: &str) -> Option<Household> {
         let key = code.trim().to_uppercase();
+        // Pre-check before `edit_map` so invalid/expired codes never rewrite or fsync `households.json`.
+        {
+            let data = self.read();
+            let invite = data.get("invites")?.as_object()?.get(&key)?;
+            if !is_live(invite) {
+                return None;
+            }
+            let hid = invite.get("household")?.as_str()?;
+            if !household_exists(&data, hid) {
+                return None;
+            }
+        }
         let uid_key = uid.to_string();
-        self.edit(|data| {
+        let joined = self.edit(|data| {
             let invite = data
                 .get_mut("invites")
                 .and_then(Value::as_object_mut)
@@ -444,30 +604,45 @@ impl Accounts {
                 return None;
             }
             let hid = invite.get("household")?.as_str()?.to_string();
-            let exists = data
-                .get("households")
-                .and_then(Value::as_object)
-                .is_some_and(|hhs| hhs.contains_key(&hid));
-            if !exists {
+            if !household_exists(data, &hid) {
                 return None;
             }
             if user_household(data, &uid_key) == Some(hid.as_str()) {
-                return self.household_from(data, Some(&hid));
+                return self
+                    .household_from(data, Some(&hid))
+                    .map(|hh| (hh, LeaveCleanup::None));
             }
-            leave_inner(&self.root, data, uid);
+            let was_approved = uid == self.admin
+                || data
+                    .get("users")
+                    .and_then(Value::as_object)
+                    .and_then(|u| u.get(&uid_key))
+                    .is_some_and(user_is_approved);
+            let cleanup = leave_inner(&self.root, data, uid);
             if let Some(users) = data.get_mut("users").and_then(Value::as_object_mut) {
-                users.insert(uid_key, json!({"name": name, "household": hid}));
+                users.insert(
+                    uid_key,
+                    json!({"name": name, "household": hid, "approved": was_approved}),
+                );
             }
             self.household_from(data, Some(&hid))
+                .map(|hh| (hh, cleanup))
+        });
+        joined.map(|(hh, cleanup)| {
+            cleanup.run();
+            hh
         })
     }
 
     pub fn leave(&self, uid: i64, hid: &str) {
         let uid_key = uid.to_string();
-        self.edit(|data| {
+        let cleanup = self.edit(|data| {
             if user_household(data, &uid_key) == Some(hid) {
-                leave_inner(&self.root, data, uid);
+                leave_inner(&self.root, data, uid)
+            } else {
+                LeaveCleanup::None
             }
         });
+        cleanup.run();
     }
 }

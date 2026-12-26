@@ -146,3 +146,48 @@ fn cheapest_empty_and_fewer_packs_tiebreak_and_max_packs() {
         packs(vec![(half, 12)])
     );
 }
+
+#[test]
+fn cheapest_handles_extreme_and_non_positive_inputs_without_overflow() {
+    let litre = milk("1 l");
+    let huge = milk("huge");
+
+    // want = i64::MAX must not overflow want + min_size - 1 or 2 * want.
+    assert_eq!(
+        cheapest(
+            i64::MAX,
+            &make_offers(vec![(litre.clone(), 1000, 50, Some(70.0))])
+        ),
+        packs(vec![(litre.clone(), 12)])
+    );
+
+    // n * o.size overflow breaks cleanly and picks the largest representable fit.
+    assert_eq!(
+        cheapest(
+            i64::MAX,
+            &make_offers(vec![(huge.clone(), i64::MAX / 2 + 1, 12, Some(70.0))])
+        ),
+        packs(vec![(huge, 1)])
+    );
+
+    // Non-positive want, non-positive sizes, and negative stock limits never panic or drop valid offers.
+    assert!(cheapest(0, &make_offers(vec![(litre.clone(), 1000, 5, Some(70.0))])).is_empty());
+    assert!(
+        cheapest(
+            i64::MIN,
+            &make_offers(vec![(litre.clone(), 1000, 5, Some(70.0))])
+        )
+        .is_empty()
+    );
+    assert!(cheapest(1000, &make_offers(vec![(litre.clone(), 0, 5, Some(70.0))])).is_empty());
+    assert_eq!(
+        cheapest(
+            1000,
+            &make_offers(vec![
+                (milk("bad"), 1000, -1, Some(10.0)),
+                (litre.clone(), 1000, 3, Some(70.0)),
+            ])
+        ),
+        packs(vec![(litre, 1)])
+    );
+}

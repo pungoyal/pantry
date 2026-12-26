@@ -61,8 +61,9 @@ fn write_unlocked<T: Serialize + ?Sized>(path: &Path, data: &T) -> io::Result<()
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
     tmp.write_all(&buf)?;
+    tmp.as_file()
+        .set_permissions(Permissions::from_mode(0o600))?;
     tmp.as_file().sync_all()?;
-    fs::set_permissions(tmp.path(), Permissions::from_mode(0o600))?;
     tmp.persist(path).map_err(|e| e.error)?;
 
     let dir = File::open(parent)?;

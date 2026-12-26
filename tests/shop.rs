@@ -13,10 +13,10 @@ use tracing_subscriber::prelude::*;
 use url::{Url, form_urlencoded};
 
 use pantry::catalog::Product;
-use pantry::http::{HttpClient, HttpError, HttpRequest, HttpResponse};
+use pantry::http::{HttpClient, HttpError, HttpRequest, HttpResponse, MAX_API_BODY_BYTES};
 use pantry::shop::{
-    self, Address, Cart, REDIRECT, RESOURCE, Rules, ShopFactory, ShopLogin, ShopSession, Stock,
-    ZeptoFactory, ZeptoLogin, ZeptoSession,
+    self, Address, Cart, NOT_ANSWERING, NOT_CONNECTED, REDIRECT, RESOURCE, Rules, ShopFactory,
+    ShopLogin, ShopSession, Stock, ZeptoFactory, ZeptoLogin, ZeptoSession,
 };
 use pantry::store;
 
@@ -449,7 +449,7 @@ impl FakeZepto {
 }
 
 impl HttpClient for FakeZepto {
-    fn send(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
+    fn send(&self, req: &HttpRequest) -> Result<HttpResponse, HttpError> {
         let mut st = self.state.lock().unwrap();
         if st.transport_error {
             return Err(HttpError::transport("ConnectionFailed", "offline"));
@@ -1277,12 +1277,14 @@ fn addressed_tool_refusal_redacts_said_from_logs_and_truncates_first_line() {
     );
 }
 
+type ScriptedHandler = Box<dyn Fn(&HttpRequest) -> Result<HttpResponse, HttpError> + Send + Sync>;
+
 struct ScriptedHttp {
-    handler: Box<dyn Fn(HttpRequest) -> Result<HttpResponse, HttpError> + Send + Sync>,
+    handler: ScriptedHandler,
 }
 
 impl HttpClient for ScriptedHttp {
-    fn send(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
+    fn send(&self, req: &HttpRequest) -> Result<HttpResponse, HttpError> {
         (self.handler)(req)
     }
 }
@@ -1567,4 +1569,144 @@ fn review_deliver_to_search_and_past_orders_edge_cases() {
     // past_orders skips FAILED, parses product_name/productName, and deduplicates across pages.
     let past = z.past_orders(20, 3);
     assert_eq!(past, vec![("Brown Bread".to_string(), 2)]);
+}
+
+#[test]
+fn list_saved_addresses_and_search_products_redact_refusal_text_from_logs() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = FakeZepto::new();
+    let login_file = setup_login(dir.path(), &fake);
+
+    let secret_address = "Villa 42 Private Lane";
+    let secret_query = "sensitive prescription item";
+    {
+        let mut st = fake.state.lock().unwrap();
+        st.refusals.insert(
+            "list_saved_addresses".to_string(),
+            format!("Blocked address {secret_address}"),
+        );
+        st.refusals.insert(
+            "search_products".to_string(),
+            format!("No results for {secret_query}"),
+        );
+    }
+
+    let mut z = open_session(&login_file, &fake).unwrap();
+    let (_, logged) = capture_logs(|| {
+        let err = z.addresses().unwrap_err();
+        assert_eq!(err.logged, "list_saved_addresses refused");
+        let err = z.search(secret_query, 5).unwrap_err();
+        assert_eq!(err.logged, "search_products refused");
+    });
+
+    for tool in ["list_saved_addresses", "search_products"] {
+        let entry = logged
+            .iter()
+            .find(|m| m.get("tool").map(String::as_str) == Some(tool))
+            .unwrap_or_else(|| panic!("expected log for {tool}"));
+        assert!(
+            !entry.contains_key("said"),
+            "refusal text leaked for {tool}: {entry:?}"
+        );
+    }
+    assert!(
+        !logged
+            .iter()
+            .flat_map(|m| m.values())
+            .any(|v| v.contains(secret_address) || v.contains(secret_query)),
+        "PII leaked into logs: {logged:?}"
+    );
+}
+
+struct DeleteOnTokenHttp {
+    inner: FakeZepto,
+    login_file: PathBuf,
+    delete_on_token: bool,
+    seen_limits: Mutex<Vec<usize>>,
+}
+
+impl HttpClient for DeleteOnTokenHttp {
+    fn send(&self, _req: &HttpRequest) -> Result<HttpResponse, HttpError> {
+        panic!("expected shop requests to use send_limited");
+    }
+
+    fn send_limited(&self, req: &HttpRequest, max_bytes: usize) -> Result<HttpResponse, HttpError> {
+        self.seen_limits.lock().unwrap().push(max_bytes);
+        let resp = self.inner.send(req);
+        if self.delete_on_token && req.url.ends_with("/token") {
+            let _ = std::fs::remove_file(&self.login_file);
+        }
+        resp
+    }
+}
+
+#[test]
+fn renew_skips_writing_when_login_file_deleted_mid_refresh_and_sets_0600_lock() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let fake = FakeZepto::new();
+    let login_file = setup_login(dir.path(), &fake);
+
+    // 1. Login deleted while /token refresh is in flight -> NOT_CONNECTED, file not recreated.
+    let http = Arc::new(DeleteOnTokenHttp {
+        inner: fake.clone(),
+        login_file: login_file.clone(),
+        delete_on_token: true,
+        seen_limits: Mutex::new(Vec::new()),
+    });
+    let mut z =
+        ZeptoSession::open_with_confirm_delay(&login_file, http.clone(), Duration::ZERO).unwrap();
+    fake.state.lock().unwrap().expired = true;
+    let err = z.deliver_to(HOME).unwrap_err();
+    assert_eq!(err.text, NOT_CONNECTED);
+    assert!(
+        !login_file.exists(),
+        "renew_now must not recreate deleted session.json"
+    );
+
+    let lock_mode = std::fs::metadata(login_file.with_extension("lock"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(lock_mode, 0o600);
+    assert!(
+        http.seen_limits
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|&n| n == MAX_API_BODY_BYTES)
+    );
+
+    // 2. Login already deleted before renewal -> NOT_CONNECTED without calling /token.
+    let dir2 = tempfile::tempdir().unwrap();
+    let fake2 = FakeZepto::new();
+    let login_file2 = setup_login(dir2.path(), &fake2);
+    let mut z2 = open_session(&login_file2, &fake2).unwrap();
+    let refresh_before = fake2.state.lock().unwrap().refresh.clone();
+    std::fs::remove_file(&login_file2).unwrap();
+    fake2.state.lock().unwrap().expired = true;
+    let err2 = z2.deliver_to(HOME).unwrap_err();
+    assert_eq!(err2.text, NOT_CONNECTED);
+    assert!(!login_file2.exists());
+    assert_eq!(fake2.state.lock().unwrap().refresh, refresh_before);
+}
+
+#[test]
+fn oversized_shop_response_is_rejected_as_not_answering() {
+    let http = Arc::new(ScriptedHttp {
+        handler: Box::new(|_| {
+            Ok(HttpResponse {
+                status: 200,
+                headers: HashMap::new(),
+                body: vec![b' '; MAX_API_BODY_BYTES + 1],
+            })
+        }),
+    });
+    assert!(!shop::reachable(http.as_ref()));
+
+    let mut login = ZeptoLogin::new(http);
+    let err = login.request_otp("9999999999").unwrap_err();
+    assert_eq!(err.text, NOT_ANSWERING);
 }
