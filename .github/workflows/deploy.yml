@@ -34,6 +34,8 @@ jobs:
       - id: tag
         run: echo "tag=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
@@ -64,6 +66,8 @@ jobs:
       DIR: ${{ vars.DEPLOY_DIR || '/opt/pantry' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/box
         with:
           host: ${{ vars.SSH_HOST }}
@@ -132,7 +136,9 @@ jobs:
               done
             } > bot.env
           )
-          scp -q compose.yaml scripts/box.sh box:"$DIR/"
+          docker compose -f compose.yaml config -q
+          scp -q compose.yaml box:"$DIR/compose.yaml.next"
+          scp -q scripts/box.sh box:"$DIR/box.sh"
           ssh box bash -s -- "$(printf '%q' "$DIR")" <<'EOF'
           set -euo pipefail
           chmod 700 "$1" "$1/box.sh"
@@ -158,13 +164,14 @@ jobs:
             echo "::error::image tag contains invalid characters." >&2
             exit 1
           fi
-          # The box logs in to ghcr only for this pull; box.sh logs out immediately after pull,
-          # and the EXIT trap guarantees logout even if the pull itself fails.
-          printf '%s' "$GHCR_TOKEN" | ssh box docker login ghcr.io --password-stdin -u "$(printf '%q' "$ACTOR")" >/dev/null
-          trap 'ssh box docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
-          ssh box bash -s -- "$(printf '%q' "$DIR")" "$(printf '%q' "$IMAGE:$TAG")" <<'EOF'
+          # Isolated DOCKER_CONFIG avoids racing with other projects' deploys on the shared box.
+          tmpcfg=$(ssh box mktemp -d)
+          cleanup() { ssh box rm -rf -- "$(printf '%q' "$tmpcfg")" >/dev/null 2>&1 || true; }
+          trap cleanup EXIT
+          printf '%s' "$GHCR_TOKEN" | ssh box env "DOCKER_CONFIG=$(printf '%q' "$tmpcfg")" docker login ghcr.io --password-stdin -u "$(printf '%q' "$ACTOR")" >/dev/null
+          ssh box bash -s -- "$(printf '%q' "$DIR")" "$(printf '%q' "$IMAGE:$TAG")" "$(printf '%q' "$tmpcfg")" <<'EOF'
           set -euo pipefail
-          "$1/box.sh" deploy "$2"
+          DOCKER_CONFIG="$3" "$1/box.sh" deploy "$2"
           EOF
 
       - name: Self-check
