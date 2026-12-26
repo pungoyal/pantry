@@ -38,11 +38,15 @@ fn cmp_full(a: &State, b: &State) -> Ordering {
 /// twice `want` (300 ml from a 500 ml pack, not a 5 l one); when the limits can't reach that, the most
 /// under `want`, cheapest. Ties go to fewer packs.
 pub fn cheapest(want: i64, offers: &[Offer]) -> IndexMap<Product, i64> {
-    if offers.is_empty() {
+    if offers.is_empty() || want <= 0 {
         return IndexMap::new();
     }
-    let min_size = offers.iter().map(|o| o.size).min().unwrap();
-    let top = (want + min_size - 1).min(2 * want);
+    let Some(min_size) = offers.iter().map(|o| o.size).filter(|&s| s > 0).min() else {
+        return IndexMap::new();
+    };
+    let top = want
+        .saturating_add(min_size.saturating_sub(1))
+        .min(want.saturating_mul(2));
 
     let mut best: IndexMap<i64, State> = IndexMap::new();
     best.insert(
@@ -56,11 +60,17 @@ pub fn cheapest(want: i64, offers: &[Offer]) -> IndexMap<Product, i64> {
 
     for o in offers {
         let unit = o.price.unwrap_or(UNPRICED);
-        let max_n = o.most.min(MAX_PACKS);
+        let max_n = if o.size > 0 {
+            o.most.clamp(0, MAX_PACKS)
+        } else {
+            0
+        };
         let mut grown: IndexMap<i64, State> = IndexMap::new();
         for (&got, state) in &best {
             for n in 0..=max_n {
-                let total = got + n * o.size;
+                let Some(total) = n.checked_mul(o.size).and_then(|add| got.checked_add(add)) else {
+                    break;
+                };
                 if total > top {
                     break;
                 }
@@ -69,7 +79,7 @@ pub fn cheapest(want: i64, offers: &[Offer]) -> IndexMap<Product, i64> {
                 counts.push(n);
                 let next = State {
                     cost: state.cost + n as f64 * unit,
-                    packs: state.packs + n,
+                    packs: state.packs.saturating_add(n),
                     counts,
                 };
                 match grown.get_mut(&total) {

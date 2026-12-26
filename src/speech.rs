@@ -245,12 +245,11 @@ impl Transcribe for GeminiTranscriber {
         };
         let resp = send_with_retries(
             self.http.as_ref(),
-            &req,
+            req,
             TRANSCRIBE_ATTEMPTS,
             self.retry_delay,
         )
         .map_err(map_http_err)?;
-        drop(req);
         let outer: Value = serde_json::from_slice(&resp.body)?;
         let text = match outer
             .get("candidates")

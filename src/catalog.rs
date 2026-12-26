@@ -239,10 +239,15 @@ impl Choice {
     pub fn wants(&self, qty: &Qty) -> Option<(i64, String)> {
         let usual = self.sizes.first().and_then(size_of);
         match qty {
-            Qty::Packs(n) => match usual {
-                Some((sz, unit)) => Some((n * sz, unit)),
-                None => Some((*n, PACK.to_string())),
-            },
+            Qty::Packs(n) => {
+                if *n < 0 {
+                    return None;
+                }
+                match usual {
+                    Some((sz, unit)) => Some((n.saturating_mul(sz), unit)),
+                    None => Some((*n, PACK.to_string())),
+                }
+            }
             Qty::Amount(text) => {
                 let want = measure(text)?;
                 let (_, usual_unit) = usual?;
@@ -509,22 +514,31 @@ pub fn measure(text: &str) -> Option<(i64, String)> {
         let Some((base, factor)) = unit_base(&unit) else {
             continue;
         };
-        let prefix = m
-            .prefix_times
-            .and_then(|s| s.parse::<i64>().ok())
-            .unwrap_or(1);
-        let suffix = m
-            .suffix_times
-            .and_then(|s| s.parse::<i64>().ok())
-            .unwrap_or(1);
+        let prefix = match m.prefix_times {
+            Some(s) => match s.parse::<i64>() {
+                Ok(n) => n,
+                Err(_) => continue,
+            },
+            None => 1,
+        };
+        let suffix = match m.suffix_times {
+            Some(s) => match s.parse::<i64>() {
+                Ok(n) => n,
+                Err(_) => continue,
+            },
+            None => 1,
+        };
+        let Some(times) = prefix.checked_mul(suffix) else {
+            continue;
+        };
         let Some(val) = m.value.and_then(|s| s.parse::<f64>().ok()) else {
             continue;
         };
-        let times = prefix * suffix;
-        let value = (times as f64 * val * factor).round_ties_even() as i64;
-        if value > 0 {
-            return Some((value, base.to_string()));
+        let total = (times as f64 * val * factor).round_ties_even();
+        if !total.is_finite() || total <= 0.0 || total >= i64::MAX as f64 {
+            continue;
         }
+        return Some((total as i64, base.to_string()));
     }
     None
 }
@@ -681,12 +695,12 @@ pub fn grouped(found: &[Product], limit: usize) -> Vec<Choice> {
 /// Counts add up, and amounts of one kind; otherwise the later one stands.
 pub fn add_qty(a: Option<&Qty>, b: &Qty) -> Qty {
     match (a, b) {
-        (Some(Qty::Packs(x)), Qty::Packs(y)) => Qty::Packs(x + y),
+        (Some(Qty::Packs(x)), Qty::Packs(y)) => Qty::Packs(x.saturating_add(*y)),
         (Some(Qty::Amount(x)), Qty::Amount(y)) => {
             if let (Some((xv, xu)), Some((yv, yu))) = (measure(x), measure(y))
                 && xu == yu
             {
-                return Qty::Amount(amount((xv + yv) as f64, &xu));
+                return Qty::Amount(amount(xv.saturating_add(yv) as f64, &xu));
             }
             b.clone()
         }
