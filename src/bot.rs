@@ -2367,22 +2367,37 @@ impl BotInner {
         }
     }
 
-    fn sweep_expired_picking(&self) {
-        let now = now_epoch_secs();
-        let pick_wait = self.deps.pick_wait_duration.as_secs_f64();
-        let stale: Vec<Picking> = {
+    fn drain_picking(&self, pred: impl Fn(&Picking) -> bool) -> Vec<Picking> {
+        let removed: Vec<Picking> = {
             let mut st = self.lock_state();
-            let expired_keys: Vec<String> = st
+            let keys: Vec<String> = st
                 .picking
                 .iter()
-                .filter(|(_, v)| now - v.started >= pick_wait)
+                .filter(|(_, v)| pred(v))
                 .map(|(k, _)| k.clone())
                 .collect();
-            expired_keys
-                .into_iter()
+            keys.into_iter()
                 .filter_map(|k| st.picking.shift_remove(&k))
                 .collect()
         };
+        for old in &removed {
+            for mid in old
+                .asks
+                .values()
+                .flat_map(|a| a.ids.iter())
+                .chain(old.checks.values().flat_map(|c| c.ids.iter()))
+                .flatten()
+            {
+                self.deps.tg.remove_buttons(old.chat_id, *mid);
+            }
+        }
+        removed
+    }
+
+    fn sweep_expired_picking(&self) {
+        let now = now_epoch_secs();
+        let pick_wait = self.deps.pick_wait_duration.as_secs_f64();
+        let stale = self.drain_picking(|v| now - v.started >= pick_wait);
         if stale.is_empty() {
             return;
         }
@@ -2393,47 +2408,14 @@ impl BotInner {
                 hh.ledger()
                     .set_basket(&combine(&hh.ledger().basket(), &old.picked));
             }
-            for mid in old
-                .asks
-                .values()
-                .flat_map(|a| a.ids.iter())
-                .chain(old.checks.values().flat_map(|c| c.ids.iter()))
-                .flatten()
-            {
-                self.deps.tg.remove_buttons(old.chat_id, *mid);
-            }
         }
         self.save();
     }
 
     fn purge_household_picking(&self, household_id: &str) -> bool {
-        let removed: Vec<Picking> = {
-            let mut st = self.lock_state();
-            let keys: Vec<String> = st
-                .picking
-                .iter()
-                .filter(|(_, v)| v.household == household_id)
-                .map(|(k, _)| k.clone())
-                .collect();
-            keys.into_iter()
-                .filter_map(|k| st.picking.shift_remove(&k))
-                .collect()
-        };
-        if removed.is_empty() {
-            return false;
-        }
-        for old in removed {
-            for mid in old
-                .asks
-                .values()
-                .flat_map(|a| a.ids.iter())
-                .chain(old.checks.values().flat_map(|c| c.ids.iter()))
-                .flatten()
-            {
-                self.deps.tg.remove_buttons(old.chat_id, *mid);
-            }
-        }
-        true
+        !self
+            .drain_picking(|v| v.household == household_id)
+            .is_empty()
     }
 
     fn start_picking(

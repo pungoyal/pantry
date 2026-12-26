@@ -514,21 +514,13 @@ pub fn measure(text: &str) -> Option<(i64, String)> {
         let Some((base, factor)) = unit_base(&unit) else {
             continue;
         };
-        let prefix = match m.prefix_times {
-            Some(s) => match s.parse::<i64>() {
-                Ok(n) => n,
-                Err(_) => continue,
-            },
-            None => 1,
+        let Ok(prefix) = m.prefix_times.map(str::parse::<i64>).transpose() else {
+            continue;
         };
-        let suffix = match m.suffix_times {
-            Some(s) => match s.parse::<i64>() {
-                Ok(n) => n,
-                Err(_) => continue,
-            },
-            None => 1,
+        let Ok(suffix) = m.suffix_times.map(str::parse::<i64>).transpose() else {
+            continue;
         };
-        let Some(times) = prefix.checked_mul(suffix) else {
+        let Some(times) = prefix.unwrap_or(1).checked_mul(suffix.unwrap_or(1)) else {
             continue;
         };
         let Some(val) = m.value.and_then(|s| s.parse::<f64>().ok()) else {

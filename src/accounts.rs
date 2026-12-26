@@ -73,6 +73,22 @@ fn user_is_approved(user: &Value) -> bool {
         .unwrap_or(true)
 }
 
+fn household_exists(data: &Map<String, Value>, hid: &str) -> bool {
+    is_valid_hid(hid)
+        && data
+            .get("households")
+            .and_then(Value::as_object)
+            .is_some_and(|hhs| hhs.contains_key(hid))
+}
+
+fn user_is_active(data: &Map<String, Value>, user: &Value) -> bool {
+    user_is_approved(user)
+        || user
+            .get("household")
+            .and_then(Value::as_str)
+            .is_some_and(|hid| household_exists(data, hid))
+}
+
 const SETTING_KEYS: &[&str] = &[
     "address_id",
     "address",
@@ -332,25 +348,10 @@ impl Accounts {
             return true;
         }
         let data = self.read();
-        let Some(user) = data
-            .get("users")
+        data.get("users")
             .and_then(Value::as_object)
             .and_then(|u| u.get(&uid.to_string()))
-        else {
-            return false;
-        };
-        if user_is_approved(user) {
-            return true;
-        }
-        user.get("household")
-            .and_then(Value::as_str)
-            .is_some_and(|hid| {
-                is_valid_hid(hid)
-                    && data
-                        .get("households")
-                        .and_then(Value::as_object)
-                        .is_some_and(|hhs| hhs.contains_key(hid))
-            })
+            .is_some_and(|user| user_is_active(&data, user))
     }
 
     /// Admin-approved users may create a standalone household; guests may only reconnect one they already own.
@@ -385,16 +386,10 @@ impl Accounts {
         let data = self.read();
         let mut out = vec![self.admin];
         if let Some(users) = data.get("users").and_then(Value::as_object) {
-            let households = data.get("households").and_then(Value::as_object);
             for (u, entry) in users {
-                let active = user_is_approved(entry)
-                    || entry
-                        .get("household")
-                        .and_then(Value::as_str)
-                        .is_some_and(|hid| {
-                            is_valid_hid(hid) && households.is_some_and(|hhs| hhs.contains_key(hid))
-                        });
-                if active && let Ok(id) = u.parse::<i64>() {
+                if user_is_active(&data, entry)
+                    && let Ok(id) = u.parse::<i64>()
+                {
                     out.push(id);
                 }
             }
@@ -595,12 +590,7 @@ impl Accounts {
                 return None;
             }
             let hid = invite.get("household")?.as_str()?;
-            if !is_valid_hid(hid)
-                || !data
-                    .get("households")
-                    .and_then(Value::as_object)
-                    .is_some_and(|hhs| hhs.contains_key(hid))
-            {
+            if !household_exists(&data, hid) {
                 return None;
             }
         }
@@ -614,12 +604,7 @@ impl Accounts {
                 return None;
             }
             let hid = invite.get("household")?.as_str()?.to_string();
-            let exists = is_valid_hid(&hid)
-                && data
-                    .get("households")
-                    .and_then(Value::as_object)
-                    .is_some_and(|hhs| hhs.contains_key(&hid));
-            if !exists {
+            if !household_exists(data, &hid) {
                 return None;
             }
             if user_household(data, &uid_key) == Some(hid.as_str()) {
@@ -643,12 +628,10 @@ impl Accounts {
             self.household_from(data, Some(&hid))
                 .map(|hh| (hh, cleanup))
         });
-        if let Some((hh, cleanup)) = joined {
+        joined.map(|(hh, cleanup)| {
             cleanup.run();
-            Some(hh)
-        } else {
-            None
-        }
+            hh
+        })
     }
 
     pub fn leave(&self, uid: i64, hid: &str) {

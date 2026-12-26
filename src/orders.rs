@@ -35,6 +35,11 @@ pub struct Outcome {
 }
 
 impl Outcome {
+    fn push_problem(&mut self, msg: String) {
+        self.problems.push(msg.clone());
+        self.logged_problems.push(msg);
+    }
+
     pub fn result(&self) -> &'static str {
         if self.placed {
             "placed"
@@ -409,9 +414,10 @@ pub fn order(
 
     if limits.budget <= 0.0 {
         out.over_limit = true;
-        let msg = format!("today's limit of ₹{} is used up", fmt_g(hh.daily_cap));
-        out.problems.push(msg.clone());
-        out.logged_problems.push(msg);
+        out.push_problem(format!(
+            "today's limit of ₹{} is used up",
+            fmt_g(hh.daily_cap)
+        ));
         return Ok(out);
     }
     if when != "now" && (when != "due" || !hh.place_orders) {
@@ -420,8 +426,7 @@ pub fn order(
         out.item_total = item_total;
         if let Some(over) = limits.over(out.item_total) {
             out.over_limit = true;
-            out.problems.push(over.clone());
-            out.logged_problems.push(over);
+            out.push_problem(over);
         } else if !hh.place_orders {
             out.asking_first = true;
         } else {
@@ -473,9 +478,7 @@ pub fn order(
         .cloned()
         .collect();
     if expected.is_empty() {
-        let msg = "none of the items can be added right now".to_string();
-        out.problems.push(msg.clone());
-        out.logged_problems.push(msg);
+        out.push_problem("none of the items can be added right now".to_string());
         return Ok(out);
     }
 

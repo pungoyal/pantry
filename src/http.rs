@@ -416,14 +416,10 @@ mod tests {
     fn ureq_client_blocks_redirects() {
         use std::io::{Read, Write};
         use std::net::TcpListener;
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicBool, Ordering};
 
         let target_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let target_addr = target_listener.local_addr().unwrap();
         target_listener.set_nonblocking(true).unwrap();
-        let target_hit = Arc::new(AtomicBool::new(false));
-        let target_hit_bg = Arc::clone(&target_hit);
 
         let origin_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let origin_addr = origin_listener.local_addr().unwrap();
@@ -459,11 +455,8 @@ mod tests {
             assert_eq!(resp.status, 302);
         }
         origin_handle.join().unwrap();
-        if target_listener.accept().is_ok() {
-            target_hit_bg.store(true, Ordering::SeqCst);
-        }
         assert!(
-            !target_hit.load(Ordering::SeqCst),
+            target_listener.accept().is_err(),
             "redirect target must never be contacted"
         );
     }
