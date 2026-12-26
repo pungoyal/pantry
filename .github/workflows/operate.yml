@@ -35,7 +35,7 @@ jobs:
         run: |
           echo "::error::Type 'remove' in confirm to delete the bot and its data." >&2
           exit 1
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           sparse-checkout: .github/actions
       - uses: ./.github/actions/box
