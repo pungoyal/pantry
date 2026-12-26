@@ -12,8 +12,8 @@ use tempfile::TempDir;
 
 use pantry::accounts::{Household, HouseholdUpdate};
 use pantry::bot::{
-    Bot, BotDeps, CARDS, CONNECT, KEPT_LIMIT, PICK_WAIT_SECS, Picking, RECONNECT, connect_button,
-    no_keyboard, order_now, share_phone,
+    Bot, BotDeps, CARDS, CONNECT, KEPT_LIMIT, MAX_QUEUED_PER_HOUSEHOLD, PICK_WAIT_SECS, Picking,
+    RECONNECT, connect_button, no_keyboard, order_now, share_phone,
 };
 use pantry::catalog::{Choice, Product, Qty};
 use pantry::config::Config;
@@ -3984,6 +3984,7 @@ fn send_ask_uses_prefetched_photo_bytes_and_falls_back_to_url() {
 struct CapturedEvent {
     level: tracing::Level,
     message: String,
+    fields: HashMap<String, String>,
     ctx: LogContext,
 }
 
@@ -3995,24 +3996,41 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for EventCapture {
         event: &tracing::Event<'_>,
         _ctx: tracing_subscriber::layer::Context<'_, S>,
     ) {
-        struct MsgVisitor(String);
-        impl tracing::field::Visit for MsgVisitor {
+        struct FieldVisitor {
+            message: String,
+            fields: HashMap<String, String>,
+        }
+        impl tracing::field::Visit for FieldVisitor {
             fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
                 if field.name() == "message" {
-                    self.0 = value.to_string();
+                    self.message = value.to_string();
+                } else {
+                    self.fields
+                        .insert(field.name().to_string(), value.to_string());
                 }
+            }
+            fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+                self.fields
+                    .insert(field.name().to_string(), value.to_string());
             }
             fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
                 if field.name() == "message" {
-                    self.0 = format!("{value:?}");
+                    self.message = format!("{value:?}");
+                } else {
+                    self.fields
+                        .insert(field.name().to_string(), format!("{value:?}"));
                 }
             }
         }
-        let mut visitor = MsgVisitor(String::new());
+        let mut visitor = FieldVisitor {
+            message: String::new(),
+            fields: HashMap::new(),
+        };
         event.record(&mut visitor);
         self.0.lock().unwrap().push(CapturedEvent {
             level: *event.metadata().level(),
-            message: visitor.0,
+            message: visitor.message,
+            fields: visitor.fields,
             ctx: logs::get_context(),
         });
     }
@@ -4282,4 +4300,466 @@ fn reconnect_resets_when_account_connects_changes_owner_or_disappears() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[test]
+fn access_request_dedups_by_uid_and_throttles_unapproved_replies() {
+    let h = Harness::new();
+    for (name, username) in [("Alice", "alice1"), ("Bob", "bob2"), ("Carol", "carol3")] {
+        h.bot.on_message(&json!({
+            "message_id": 1,
+            "chat": {"id": 77, "type": "private"},
+            "from": {"id": 77, "first_name": name, "username": username},
+            "text": "hi",
+        }));
+    }
+    let admin_alerts: Vec<_> =
+        h.tg.sent()
+            .into_iter()
+            .filter(|m| m.chat_id == ADMIN && m.text.contains("wants to use the bot."))
+            .collect();
+    assert_eq!(admin_alerts.len(), 1);
+    let welcomes: Vec<_> =
+        h.tg.sent()
+            .into_iter()
+            .filter(|m| m.chat_id == 77 && m.text.starts_with("👋 Hi "))
+            .collect();
+    assert_eq!(welcomes.len(), 1);
+
+    for _ in 0..4 {
+        h.bot.on_message(&message("/id", 77));
+        h.bot.on_message(&message("/start BOGUSCODE123", 77));
+    }
+    let id_replies: Vec<_> =
+        h.tg.sent()
+            .into_iter()
+            .filter(|m| m.chat_id == 77 && m.text == "Your Telegram id is 77.")
+            .collect();
+    assert_eq!(id_replies.len(), 1);
+    let bad_invite_replies: Vec<_> =
+        h.tg.sent()
+            .into_iter()
+            .filter(|m| m.chat_id == 77 && m.text.starts_with("That invite link has expired"))
+            .collect();
+    assert_eq!(bad_invite_replies.len(), 1);
+}
+
+#[test]
+fn join_switch_serializes_through_worker_and_notifies_new_owner() {
+    let h = Harness::new();
+    let hh = h.connect_shop();
+    let session = h.cfg.data_dir.join("other_join.json");
+    fs::write(&session, "{}").unwrap();
+    let addr = addr_home();
+    let other = h
+        .bot
+        .accounts()
+        .connect(ADMIN, "Meera", &addr.id, &addr.to_string(), &session);
+
+    let hh_code = h.bot.accounts().invite(&hh.id);
+    h.bot.accounts().join(7, "Ravi", &hh_code);
+
+    // Record a reconnected marker for hh to verify join cleans it up on handover.
+    h.bot.accounts().update(
+        &hh.id,
+        HouseholdUpdate {
+            address_id: Some(String::new()),
+            ..Default::default()
+        },
+    );
+    h.bot.resume();
+    assert_eq!(
+        store::read_map(h.bot.saved_path())["reconnected"][&hh.id],
+        json!(NEW)
+    );
+
+    let other_code = h.bot.accounts().invite(&other.id);
+    // Space-padded lowercase code produces normalized join:{UPPER} callback_data.
+    h.bot.on_message(&message(
+        &format!("/start   {}   ", other_code.to_lowercase()),
+        NEW,
+    ));
+    let confirm = h.said("This link moves you", NEW);
+    let btn_data = confirm.buttons.unwrap()[0].1.clone();
+    assert_eq!(btn_data, format!("join:{other_code}"));
+
+    let pause = h.pause_worker();
+    h.bot.on_button(&json!({
+        "id": "q",
+        "from": {"id": NEW, "first_name": "Asha"},
+        "data": btn_data,
+        "message": {"chat": {"id": NEW}, "message_id": confirm.id},
+    }));
+    // Still in old household while worker is paused.
+    assert_eq!(h.bot.accounts().household_of(NEW).unwrap().id, hh.id);
+    assert!(hh.state_file().exists());
+
+    pause.resume();
+    h.sent("🎉 Welcome! You now order with Meera's", NEW, "");
+    h.said(
+        "You now own this shop account. /setup to log it in with yours.",
+        7,
+    );
+    h.bot.wait_idle();
+    assert_eq!(h.bot.accounts().household_of(NEW).unwrap().id, other.id);
+    assert_eq!(h.bot.accounts().get(&hh.id).unwrap().owner, 7);
+    assert!(!hh.state_file().exists());
+    assert!(
+        store::read_map(h.bot.saved_path())["reconnected"]
+            .as_object()
+            .unwrap()
+            .get(&hh.id)
+            .is_none()
+    );
+}
+
+#[test]
+fn ordering_off_downgrades_llm_now_until_order_now_button() {
+    let h = Harness::new();
+    let hh = h.connect_shop();
+    h.bot.accounts().update(
+        &hh.id,
+        HouseholdUpdate {
+            place_orders: Some(false),
+            ..Default::default()
+        },
+    );
+
+    h.read.set_request(Request {
+        add: vec![("bread".into(), Qty::Packs(2))],
+        now: true,
+        ..Default::default()
+    });
+    h.bot.on_message(&message("2 bread abhi", NEW));
+    h.sent("🧺 Your basket", NEW, "Ordering is off");
+    h.bot.wait_idle();
+    assert_eq!(h.shop.state.lock().unwrap().opened, 0);
+    assert!(placed(&hh).is_empty());
+
+    // Standalone "order now" text with LLM now=true is also downgraded.
+    h.read.set_request(Request {
+        now: true,
+        ..Default::default()
+    });
+    h.bot.on_message(&message("order now", NEW));
+    h.bot.wait_idle();
+    assert_eq!(h.shop.state.lock().unwrap().opened, 0);
+    assert!(placed(&hh).is_empty());
+
+    // Explicit Order now button tap still places the order.
+    h.tap(&hh, None, NEW, None);
+    h.said("✅ Ordered", NEW);
+    h.bot.wait_idle();
+    assert_eq!(placed(&hh), vec![vec![("bread".into(), Qty::Packs(2))]]);
+}
+
+#[test]
+fn group_chat_restricts_invite_and_redacts_settings_address() {
+    let h = Harness::new();
+    let _hh = h.connect_shop();
+
+    h.bot.on_message(&group_message("/invite", NEW, -5));
+    h.said("Send /invite in a private chat", -5);
+    assert!(
+        !h.tg
+            .sent()
+            .iter()
+            .any(|m| m.chat_id == -5 && m.text.contains("https://t.me/"))
+    );
+
+    h.bot.on_message(&group_message("/settings", NEW, -5));
+    let grp_settings = h.said("Delivery:", -5);
+    assert!(
+        grp_settings
+            .text
+            .starts_with("Delivery: Home (/setup to change)")
+    );
+    assert!(!grp_settings.text.contains("T6/503"));
+    assert!(!grp_settings.text.contains("MG Road"));
+
+    h.bot.on_message(&group_message("/limit 2000", NEW, -5));
+    let grp_change = h.sent("Delivery:", -5, "Daily limit: ₹2000");
+    assert!(grp_change.starts_with("Delivery: Home (/setup to change)"));
+    assert!(!grp_change.contains("T6/503"));
+
+    // Private chat still shows the full address.
+    h.bot.on_message(&message("/settings", NEW));
+    let dm_settings = h.said("Delivery:", NEW);
+    assert!(
+        dm_settings
+            .text
+            .starts_with("Delivery: Home: T6/503, MG Road (/setup to change)")
+    );
+}
+
+#[test]
+fn guest_cannot_setup_until_approved_and_loses_access_when_removed() {
+    let h = Harness::new();
+    let hh = h.connect_shop();
+    let code = h.bot.accounts().invite(&hh.id);
+    h.bot.accounts().join(7, "Ravi", &code);
+
+    h.bot.on_message(&message("/setup", 7));
+    h.said("Only admin-approved users can connect", 7);
+    assert!(
+        !h.tg
+            .sent()
+            .iter()
+            .any(|m| m.chat_id == 7 && m.text.starts_with("Let's connect"))
+    );
+    let alert = h.said("Asha wants to use the bot.", ADMIN);
+    assert_eq!(alert.buttons.unwrap()[0].1, "allow:7");
+
+    // Admin approval grants setup access and starts setup.
+    h.bot.on_button(&json!({
+        "id": "q",
+        "from": {"id": ADMIN},
+        "data": "allow:7",
+    }));
+    h.said("Let's connect", 7);
+
+    // Another guest who is removed loses access immediately.
+    let code2 = h.bot.accounts().invite(&hh.id);
+    h.bot.accounts().join(8, "Meera", &code2);
+    h.bot.on_message(&message("/members", NEW));
+    let mem_msg = h.said("Ordering with this account:", NEW);
+    let rm_btn = mem_msg
+        .buttons
+        .unwrap()
+        .into_iter()
+        .find(|(l, _)| l == "Remove Meera")
+        .map(|(_, d)| d)
+        .unwrap();
+    h.bot.on_button(&json!({
+        "id": "q",
+        "from": {"id": NEW},
+        "data": rm_btn,
+        "message": {"chat": {"id": NEW}, "message_id": mem_msg.id},
+    }));
+    h.said("Removed Meera.", NEW);
+    h.bot.wait_idle();
+    assert!(!h.bot.accounts().allowed(8));
+
+    h.bot.on_message(&message("2 bread", 8));
+    h.said("👋 Hi ", 8);
+    assert_eq!(h.bot.unfinished_tasks(), 0);
+}
+
+#[test]
+fn order_finished_and_worker_failure_logs_redact_pii_and_upstream_bodies() {
+    use tracing_subscriber::prelude::*;
+
+    let events = Arc::new(Mutex::new(Vec::<CapturedEvent>::new()));
+    let subscriber = tracing_subscriber::registry().with(EventCapture(Arc::clone(&events)));
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    // Run synchronously via a dedicated Bot instance's worker with the subscriber installed
+    // by driving orders via `settled` (on current thread) for order finished, and checking
+    // `IntentError::Api` redaction.
+    let h = Harness::new();
+    let hh = h.connect_shop();
+    h.shop.state.lock().unwrap().place_fail = Some(FailKind::Shop(ShopError::with_logged(
+        "the shop said: Flat 42B Secret Street is outside delivery zone",
+        "the shop refused the request",
+    )));
+    let mut p = Picking::new(NEW, &hh.id);
+    p.picked.push(("bread".into(), Qty::Packs(2)));
+    p.when = "now".to_string();
+    h.bot.settled(NEW, &hh, p);
+
+    // Telegram reply to user still includes the helpful shop text.
+    h.sent(
+        "⚠️ I couldn't confirm the order",
+        NEW,
+        "Flat 42B Secret Street",
+    );
+
+    // `order finished` log contains only the redacted problem.
+    let captured = events.lock().unwrap().clone();
+    let finished = captured
+        .iter()
+        .find(|e| e.message == "order finished")
+        .expect("order finished event logged");
+    let ctx_dbg = format!("{:?}", finished.ctx);
+    assert!(ctx_dbg.contains("the shop refused the request"));
+    assert!(!ctx_dbg.contains("Flat 42B Secret Street"));
+
+    // Worker failure on IntentError::Api logs kind + status only, never raw response body.
+    drop(_guard);
+    let h2 = Harness::new();
+    let _hh2 = h2.connect_shop();
+    let events2 = Arc::new(Mutex::new(Vec::<CapturedEvent>::new()));
+    let ev2_clone = Arc::clone(&events2);
+    h2.read.set_fn(move |_, _, _| {
+        Err(IntentError::Api {
+            status: 400,
+            detail: "SENSITIVE_UPSTREAM_BODY_LEAK".to_string(),
+        })
+    });
+    // Install subscriber on the worker thread via a custom job.
+    let sub_installed = Arc::new((Mutex::new(false), Condvar::new()));
+    let si = Arc::clone(&sub_installed);
+    h2.bot.enqueue_custom(NEW, "install_sub", move || {
+        let sub = tracing_subscriber::registry().with(EventCapture(ev2_clone));
+        let _ = tracing::subscriber::set_global_default(sub);
+        let (lock, cvar) = &*si;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    });
+    {
+        let (lock, cvar) = &*sub_installed;
+        let guard = lock.lock().unwrap();
+        drop(cvar.wait_while(guard, |v| !*v).unwrap());
+    }
+    h2.bot.on_message(&message("2 bread", NEW));
+    h2.said("Something went wrong.", NEW);
+    h2.bot.wait_idle();
+
+    let captured2 = events2.lock().unwrap().clone();
+    let fail_ev = captured2
+        .iter()
+        .find(|e| e.message == "job failed")
+        .expect("job failed event logged");
+    assert_eq!(
+        fail_ev.fields.get("kind").map(String::as_str),
+        Some("ApiError")
+    );
+    assert_eq!(
+        fail_ev.fields.get("status").map(String::as_str),
+        Some("400")
+    );
+    assert!(
+        !fail_ev
+            .fields
+            .values()
+            .any(|v| v.contains("SENSITIVE_UPSTREAM_BODY_LEAK"))
+    );
+}
+
+#[test]
+fn per_household_queue_cap_basket_isolation_and_picking_sweep() {
+    let h = Harness::new();
+    let hh = h.connect_shop();
+
+    h.read.set_request(Request::default());
+    let pause = h.pause_worker();
+    for i in 0..(MAX_QUEUED_PER_HOUSEHOLD + 2) {
+        h.bot.on_message(&message(&format!("msg {i}"), NEW));
+    }
+    let full_msgs: Vec<_> =
+        h.tg.sent()
+            .into_iter()
+            .filter(|m| m.chat_id == NEW && m.text.starts_with("Too many requests"))
+            .collect();
+    assert_eq!(full_msgs.len(), 2);
+    pause.resume();
+    h.bot.wait_idle();
+
+    // Household B can view /basket while household A has a job running on the worker.
+    let session_b = h.cfg.data_dir.join("b.json");
+    fs::write(&session_b, "{}").unwrap();
+    let addr = addr_home();
+    let _hh_b = h
+        .bot
+        .accounts()
+        .connect(ADMIN, "Meera", &addr.id, &addr.to_string(), &session_b);
+    let entered = Arc::new((Mutex::new(false), Condvar::new()));
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let e_clone = Arc::clone(&entered);
+    let r_clone = Arc::clone(&release);
+    h.read.set_fn(move |_, _, _| {
+        {
+            let (lock, cvar) = &*e_clone;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        let (lock, cvar) = &*r_clone;
+        let guard = lock.lock().unwrap();
+        drop(cvar.wait_while(guard, |go| !*go).unwrap());
+        Ok(Request::default())
+    });
+    h.bot.on_message(&message("hello", NEW));
+    {
+        let (lock, cvar) = &*entered;
+        let guard = lock.lock().unwrap();
+        drop(cvar.wait_while(guard, |v| !*v).unwrap());
+    }
+    // Household A is busy, but Household B's /basket succeeds immediately.
+    h.bot.on_message(&message("/basket", NEW));
+    h.said("An order is in progress", NEW);
+    h.bot.on_message(&message("/basket", ADMIN));
+    h.said("The basket is empty.", ADMIN);
+    {
+        let (lock, cvar) = &*release;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    }
+    h.bot.wait_idle();
+
+    // Expired picking entries are swept during health().
+    let mut old_pick = Picking::new(NEW, &hh.id);
+    old_pick.started -= (PICK_WAIT_SECS + 10) as f64;
+    h.bot.with_picking(|p| {
+        p.insert("expired1".to_string(), old_pick);
+    });
+    h.bot.health();
+    assert!(h.bot.with_picking(|p| p.is_empty()));
+}
+
+#[test]
+fn combined_basket_and_incoming_qty_triggers_unusual_without_double_counting() {
+    let h = Harness::new();
+    let hh = h.connect_shop();
+    hh.ledger().set_basket(&[("bread".into(), Qty::Packs(6))]);
+
+    h.read.set_request(Request {
+        add: vec![("bread".into(), Qty::Packs(6))],
+        ..Default::default()
+    });
+    h.bot.on_message(&message("6 bread", NEW));
+    h.press("❓ bread ×12? That's a lot for a first order.", "Yes, ×12");
+    h.sent("⏳ I'll order this", NEW, "Total ₹720");
+    h.bot.wait_idle();
+    assert_eq!(hh.ledger().basket(), vec![("bread".into(), Qty::Packs(12))]);
+}
+
+#[test]
+fn remove_checks_membership_and_group_hold_pauses_when_initiator_leaves() {
+    let h = Harness::with_durations(
+        Duration::from_millis(120),
+        Duration::from_secs(60),
+        Duration::from_secs(PICK_WAIT_SECS),
+    );
+    let hh = h.connect_shop();
+    let code = h.bot.accounts().invite(&hh.id);
+    h.bot.accounts().join(7, "Ravi", &code);
+
+    // Owner of another household cannot strip buttons off hh's /members message.
+    let session_b = h.cfg.data_dir.join("other_owner.json");
+    fs::write(&session_b, "{}").unwrap();
+    let addr = addr_home();
+    let _other = h
+        .bot
+        .accounts()
+        .connect(ADMIN, "Meera", &addr.id, &addr.to_string(), &session_b);
+    h.bot.on_button(&json!({
+        "id": "q",
+        "from": {"id": ADMIN},
+        "data": "remove:7",
+        "message": {"chat": {"id": -5}, "message_id": 99},
+    }));
+    assert!(!h.tg.unbuttoned().contains(&(-5, 99)));
+    assert_eq!(h.bot.accounts().household_of(7).unwrap().id, hh.id);
+
+    // Hold initiated in a group chat by member 7 pauses when 7 leaves before expiry.
+    h.bot.on_message(&group_message("2 bread", 7, -5));
+    h.said("⏳ I'll order this", -5);
+    h.bot.wait_idle();
+    h.bot.accounts().leave(7, &hh.id);
+    assert_eq!(
+        h.said("⏸ The waiting order wasn't placed, since Ravi left", NEW)
+            .buttons,
+        Some(order_now(&hh))
+    );
+    assert!(placed(&hh).is_empty());
 }

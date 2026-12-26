@@ -71,6 +71,7 @@ pub const PICK_CANDIDATES: usize = 12;
 pub const PICK_HOLD_SECS: u64 = 60;
 pub const PICK_WAIT_SECS: u64 = 600;
 pub const STALE_SECS: i64 = 300;
+pub const MAX_QUEUED_PER_HOUSEHOLD: usize = 8;
 pub const KEPT: &str = "Still in the /basket: tap Order now to try again, or /clear to empty it.";
 pub const KEPT_LIMIT: &str = "Still in the /basket: raise today's limit with /limit, then tap Order now; or /clear to empty it.";
 pub const HEARTBEAT_PATH: &str = "/tmp/heartbeat";
@@ -82,6 +83,11 @@ pub const KEEP_SECS: f64 = 86400.0;
 const PAST_ORDERS_LIMIT: usize = 20;
 const PAST_ORDERS_PAGES: usize = 3;
 const SEARCH_FETCH_LIMIT: usize = 24;
+const MAX_ALERTED: usize = 1024;
+const MAX_WANTS_SETUP: usize = 512;
+const WANTS_SETUP_TTL_SECS: i64 = 24 * 3600;
+const UNAPPROVED_ID_COOLDOWN_SECS: i64 = 60;
+const UNAPPROVED_INVITE_COOLDOWN_SECS: i64 = 60;
 
 /// One-time reply keyboard offering to connect a shop account.
 pub fn connect_button() -> Value {
@@ -160,6 +166,35 @@ fn basket_text(hh: &Household) -> String {
 
 fn base_name(text: &str) -> String {
     normalize(&strip_quantity(text))
+}
+
+fn address_label(address: &str) -> &str {
+    match address.split_once(':') {
+        Some((label, _)) if !label.trim().is_empty() => label.trim(),
+        _ if address.is_empty() => "",
+        _ => "saved address",
+    }
+}
+
+fn prune_and_insert_ts<K: Eq + std::hash::Hash + Clone>(
+    map: &mut HashMap<K, NaiveDateTime>,
+    key: K,
+    now: NaiveDateTime,
+    ttl_secs: i64,
+    max_len: usize,
+) -> bool {
+    let ttl = chrono::Duration::seconds(ttl_secs);
+    map.retain(|_, ts| now - *ts < ttl);
+    if map.contains_key(&key) {
+        return false;
+    }
+    if map.len() >= max_len
+        && let Some(oldest) = map.iter().min_by_key(|(_, ts)| *ts).map(|(k, _)| k.clone())
+    {
+        map.remove(&oldest);
+    }
+    map.insert(key, now);
+    true
 }
 
 fn choice_image(choice: &Choice) -> Option<&str> {
@@ -418,21 +453,14 @@ impl BotDeps {
 
 enum JobError {
     Shop(ShopError),
-    Other { kind: String, detail: String },
+    Other { kind: String, status: Option<u16> },
 }
 
 impl JobError {
-    fn from_panic(payload: Box<dyn std::any::Any + Send>) -> Self {
-        let detail = if let Some(s) = payload.downcast_ref::<&str>() {
-            (*s).to_string()
-        } else if let Some(s) = payload.downcast_ref::<String>() {
-            s.clone()
-        } else {
-            "panic".to_string()
-        };
+    fn from_panic(_payload: Box<dyn std::any::Any + Send>) -> Self {
         Self::Other {
             kind: "RuntimeError".to_string(),
-            detail,
+            status: None,
         }
     }
 }
@@ -445,27 +473,35 @@ impl From<ShopError> for JobError {
 
 impl From<IntentError> for JobError {
     fn from(err: IntentError) -> Self {
+        let status = match &err {
+            IntentError::Api { status, .. } => Some(*status),
+            _ => None,
+        };
         Self::Other {
             kind: err.kind().to_string(),
-            detail: err.to_string(),
+            status,
         }
     }
 }
 
 impl From<TelegramError> for JobError {
-    fn from(err: TelegramError) -> Self {
+    fn from(_err: TelegramError) -> Self {
         Self::Other {
             kind: "TelegramError".to_string(),
-            detail: err.to_string(),
+            status: None,
         }
     }
 }
 
 impl From<SpeechError> for JobError {
     fn from(err: SpeechError) -> Self {
+        let status = match &err {
+            SpeechError::Api { status, .. } => Some(*status),
+            _ => None,
+        };
         Self::Other {
             kind: err.kind().to_string(),
-            detail: err.to_string(),
+            status,
         }
     }
 }
@@ -509,6 +545,7 @@ enum Job {
     },
     AnswerOthers {
         chat_id: i64,
+        by_uid: Option<i64>,
         message_id: i64,
         household_id: String,
         yes: bool,
@@ -521,17 +558,20 @@ enum Job {
     },
     Order {
         chat_id: i64,
+        by_uid: Option<i64>,
         household_id: String,
         items: Vec<(String, Qty)>,
         when: String,
     },
     Settled {
         chat_id: i64,
+        by_uid: Option<i64>,
         household_id: String,
         picking: Box<Picking>,
     },
     Release {
         chat_id: i64,
+        by_uid: Option<i64>,
         household_id: String,
         token: u64,
     },
@@ -539,6 +579,12 @@ enum Job {
         chat_id: i64,
         household_id: String,
         member: i64,
+    },
+    Join {
+        chat_id: i64,
+        uid: i64,
+        name: String,
+        code: String,
     },
     Custom {
         chat_id: i64,
@@ -561,6 +607,7 @@ impl Job {
             Job::Settled { .. } => "settled",
             Job::Release { .. } => "release",
             Job::DropMember { .. } => "drop",
+            Job::Join { .. } => "join",
             Job::Custom { name, .. } => name,
         }
     }
@@ -578,13 +625,14 @@ impl Job {
             | Job::Settled { chat_id, .. }
             | Job::Release { chat_id, .. }
             | Job::DropMember { chat_id, .. }
+            | Job::Join { chat_id, .. }
             | Job::Custom { chat_id, .. } => *chat_id,
         }
     }
 
     fn household_id(&self) -> Option<&str> {
         match self {
-            Job::Health { .. } | Job::Custom { .. } => None,
+            Job::Health { .. } | Job::Join { .. } | Job::Custom { .. } => None,
             Job::Clear { household_id, .. }
             | Job::ResetCmd { household_id, .. }
             | Job::Voice { household_id, .. }
@@ -601,6 +649,7 @@ impl Job {
 
 struct JobQueueState {
     queue: VecDeque<(Job, LogContext)>,
+    running: Option<Option<String>>,
     unfinished: usize,
     closed: bool,
 }
@@ -616,6 +665,7 @@ impl JobQueue {
         Self {
             state: Mutex::new(JobQueueState {
                 queue: VecDeque::new(),
+                running: None,
                 unfinished: 0,
                 closed: false,
             }),
@@ -629,10 +679,27 @@ impl JobQueue {
     }
 
     fn push(&self, job: Job, ctx: LogContext) {
+        let _ = self.try_push(job, ctx, None);
+    }
+
+    fn try_push(&self, job: Job, ctx: LogContext, per_household_limit: Option<usize>) -> bool {
         let mut st = self.lock();
+        if let Some(limit) = per_household_limit
+            && let Some(hid) = job.household_id()
+        {
+            let pending = st
+                .queue
+                .iter()
+                .filter(|(j, _)| j.household_id() == Some(hid))
+                .count();
+            if pending >= limit {
+                return false;
+            }
+        }
         st.queue.push_back((job, ctx));
         st.unfinished += 1;
         self.has_item.notify_one();
+        true
     }
 
     fn pop(&self) -> Option<(Job, LogContext)> {
@@ -640,15 +707,30 @@ impl JobQueue {
         while st.queue.is_empty() && !st.closed {
             st = self.has_item.wait(st).unwrap_or_else(|e| e.into_inner());
         }
-        st.queue.pop_front()
+        let item = st.queue.pop_front()?;
+        st.running = Some(item.0.household_id().map(str::to_string));
+        Some(item)
     }
 
     fn task_done(&self) {
         let mut st = self.lock();
+        st.running = None;
         st.unfinished = st.unfinished.saturating_sub(1);
         if st.unfinished == 0 {
             self.all_done.notify_all();
         }
+    }
+
+    fn is_busy_for(&self, hid: &str) -> bool {
+        let st = self.lock();
+        if let Some(ref active) = st.running
+            && active.as_deref().is_none_or(|h| h == hid)
+        {
+            return true;
+        }
+        st.queue
+            .iter()
+            .any(|(j, _)| j.household_id().is_none_or(|h| h == hid))
     }
 
     fn unfinished_tasks(&self) -> usize {
@@ -700,9 +782,11 @@ struct BotState {
     offset: Option<i64>,
     picking: IndexMap<String, Picking>,
     holds: HashMap<String, HoldHandle>,
+    hold_by: BTreeMap<String, i64>,
     replies: HashMap<i64, SetupReplyEntry>,
-    wants_setup: HashMap<i64, String>,
+    wants_setup: HashMap<i64, (String, NaiveDateTime)>,
     alerted: HashMap<(i64, String), NaiveDateTime>,
+    unapproved_replied: HashMap<(i64, &'static str), NaiveDateTime>,
     reconnected: BTreeMap<String, i64>,
     username: String,
 }
@@ -767,6 +851,14 @@ impl BotInner {
                 }
             }
         }
+        let mut hold_by = BTreeMap::new();
+        if fresh && let Some(map) = saved.get("hold_by").and_then(Value::as_object) {
+            for (hid, initiator) in map {
+                if let Some(uid) = initiator.as_i64() {
+                    hold_by.insert(hid.clone(), uid);
+                }
+            }
+        }
         Self {
             cfg,
             deps,
@@ -780,9 +872,11 @@ impl BotInner {
                 offset,
                 picking,
                 holds: HashMap::new(),
+                hold_by,
                 replies: HashMap::new(),
                 wants_setup: HashMap::new(),
                 alerted: HashMap::new(),
+                unapproved_replied: HashMap::new(),
                 reconnected,
                 username: String::new(),
             }),
@@ -923,6 +1017,7 @@ impl BotInner {
             "at": now_epoch_secs(),
             "picking": picking,
             "reconnected": st.reconnected,
+            "hold_by": st.hold_by,
         });
         if let Err(e) = store::write(&self.saved, &payload) {
             tracing::error!(error = %e, "bot state not saved");
@@ -934,10 +1029,11 @@ impl BotInner {
         let active: HashSet<&str> = households.iter().map(|hh| hh.id.as_str()).collect();
         let mut dirty = {
             let mut st = self.lock_state();
-            let before = st.reconnected.len();
+            let before = st.reconnected.len() + st.hold_by.len();
             st.reconnected
                 .retain(|hid, _| active.contains(hid.as_str()));
-            st.reconnected.len() != before
+            st.hold_by.retain(|hid, _| active.contains(hid.as_str()));
+            st.reconnected.len() + st.hold_by.len() != before
         };
 
         for hh in households {
@@ -968,19 +1064,26 @@ impl BotInner {
                     }
                 }
                 let Some((chat_id, until)) = hh.ledger().hold() else {
+                    if self.lock_state().hold_by.remove(&hh.id).is_some() {
+                        dirty = true;
+                    }
                     return;
                 };
+                let by_uid = self.lock_state().hold_by.get(&hh.id).copied();
                 let now = Local::now().naive_local();
                 if now - until < chrono::Duration::seconds(STALE_SECS) {
                     let rem_ms = (until - now).num_milliseconds().max(0) as u64;
-                    self.hold(chat_id, &hh, Duration::from_millis(rem_ms));
+                    self.hold(chat_id, by_uid, &hh, Duration::from_millis(rem_ms));
                 } else {
                     hh.ledger().set_hold(None);
+                    if self.lock_state().hold_by.remove(&hh.id).is_some() {
+                        dirty = true;
+                    }
                     let text = format!(
                         "⏸ I was offline, so the order due at {} wasn't placed. {KEPT}",
                         until.format("%H:%M")
                     );
-                    let to = self.chat_for(&hh, chat_id);
+                    let to = self.chat_for(&hh, chat_id, by_uid);
                     self.offer_now(to, &hh, &text);
                 }
             });
@@ -993,6 +1096,22 @@ impl BotInner {
 
     fn queue(&self, job: Job) {
         self.jobs.push(job, logs::get_context());
+    }
+
+    fn try_queue(&self, chat_id: i64, job: Job) -> bool {
+        if self
+            .jobs
+            .try_push(job, logs::get_context(), Some(MAX_QUEUED_PER_HOUSEHOLD))
+        {
+            true
+        } else {
+            tracing::warn!("job queue full");
+            self.tell(
+                chat_id,
+                "Too many requests in progress; please wait a moment.",
+            );
+            false
+        }
     }
 
     fn worker_loop(self: &Arc<Self>) {
@@ -1045,8 +1164,12 @@ impl BotInner {
                     tracing::warn!(error = %e.logged, "job stopped by the shop");
                     self.tell(chat_id, &format!("❌ Couldn't order: {e}."));
                 }
-                Err(JobError::Other { kind, detail }) => {
-                    tracing::error!(error = %detail, kind = %kind, "job failed");
+                Err(JobError::Other { kind, status }) => {
+                    if let Some(status) = status {
+                        tracing::error!(kind = %kind, status = status, "job failed");
+                    } else {
+                        tracing::error!(kind = %kind, "job failed");
+                    }
                     self.tell(
                         chat_id,
                         "Something went wrong. Nothing was ordered unless you got a ✅.",
@@ -1093,12 +1216,13 @@ impl BotInner {
             }
             Job::AnswerOthers {
                 chat_id,
+                by_uid,
                 message_id,
                 yes,
                 ..
             } => {
                 let hh = household.expect("household resolved");
-                self.answer_others(chat_id, message_id, &hh, yes)
+                self.answer_others(chat_id, by_uid, message_id, &hh, yes)
             }
             Job::ResetButton {
                 chat_id,
@@ -1111,28 +1235,46 @@ impl BotInner {
             }
             Job::Order {
                 chat_id,
+                by_uid,
                 items,
                 when,
                 ..
             } => {
                 let hh = household.expect("household resolved");
-                self.order(chat_id, &hh, &items, &when, None)
+                self.order(chat_id, by_uid, &hh, &items, &when, None)
             }
             Job::Settled {
-                chat_id, picking, ..
+                chat_id,
+                by_uid,
+                picking,
+                ..
             } => {
                 let hh = household.expect("household resolved");
-                self.settled(chat_id, &hh, *picking)
+                self.settled(chat_id, by_uid, &hh, *picking)
             }
-            Job::Release { chat_id, token, .. } => {
+            Job::Release {
+                chat_id,
+                by_uid,
+                token,
+                ..
+            } => {
                 let hh = household.expect("household resolved");
-                self.release(chat_id, &hh, token)
+                self.release(chat_id, by_uid, &hh, token)
             }
             Job::DropMember {
                 chat_id, member, ..
             } => {
                 let hh = household.expect("household resolved");
                 self.drop_member(chat_id, &hh, member);
+                Ok(())
+            }
+            Job::Join {
+                chat_id,
+                uid,
+                name,
+                code,
+            } => {
+                self.complete_join(chat_id, uid, &name, &code);
                 Ok(())
             }
             Job::Custom { func, .. } => {
@@ -1185,6 +1327,7 @@ impl BotInner {
     }
 
     fn health(&self) {
+        self.sweep_expired_picking();
         for hh in self.accounts.all() {
             logs::with_bound("household_id", hh.id.clone(), || {
                 if hh.address_id.is_empty() {
@@ -1236,22 +1379,54 @@ impl BotInner {
     }
 
     fn alert(&self, uid: i64, text: &str, buttons: Option<&[Button]>) {
+        self.alert_keyed(uid, text, text, buttons);
+    }
+
+    fn alert_keyed(&self, uid: i64, key: &str, text: &str, buttons: Option<&[Button]>) {
         let now = Local::now().naive_local();
         let should_send = {
             let mut st = self.lock_state();
-            let key = (uid, text.to_string());
-            if let Some(last) = st.alerted.get(&key)
-                && now - *last < chrono::Duration::seconds(ALERT_REPEAT_SECS)
-            {
-                false
-            } else {
-                st.alerted.insert(key, now);
-                true
-            }
+            prune_and_insert_ts(
+                &mut st.alerted,
+                (uid, key.to_string()),
+                now,
+                ALERT_REPEAT_SECS,
+                MAX_ALERTED,
+            )
         };
         if should_send {
             self.say(uid, text, buttons, None, None);
         }
+    }
+
+    fn allow_unapproved_reply(&self, uid: i64, kind: &'static str, window_secs: i64) -> bool {
+        let now = Local::now().naive_local();
+        let mut st = self.lock_state();
+        prune_and_insert_ts(
+            &mut st.unapproved_replied,
+            (uid, kind),
+            now,
+            window_secs,
+            MAX_ALERTED,
+        )
+    }
+
+    fn record_wants_setup(&self, uid: i64, name: &str) {
+        let now = Local::now().naive_local();
+        let ttl = chrono::Duration::seconds(WANTS_SETUP_TTL_SECS);
+        let mut st = self.lock_state();
+        st.wants_setup.retain(|_, (_, ts)| now - *ts < ttl);
+        if st.wants_setup.contains_key(&uid) || st.wants_setup.len() < MAX_WANTS_SETUP {
+            st.wants_setup.insert(uid, (name.to_string(), now));
+        }
+    }
+
+    fn take_wants_setup(&self, uid: i64) -> Option<String> {
+        let now = Local::now().naive_local();
+        let ttl = chrono::Duration::seconds(WANTS_SETUP_TTL_SECS);
+        let mut st = self.lock_state();
+        st.wants_setup.retain(|_, (_, ts)| now - *ts < ttl);
+        st.wants_setup.remove(&uid).map(|(name, _)| name)
     }
 
     fn on_message(self: &Arc<Self>, msg: &Value) {
@@ -1316,7 +1491,11 @@ impl BotInner {
         tracing::info!(kind = kind, private = private, "message received");
 
         if command == "/id" {
-            self.tell(chat_id, &format!("Your Telegram id is {uid}."));
+            if self.accounts.allowed(uid)
+                || self.allow_unapproved_reply(uid, "id", UNAPPROVED_ID_COOLDOWN_SECS)
+            {
+                self.tell(chat_id, &format!("Your Telegram id is {uid}."));
+            }
             return;
         }
         if command == "/start" && !arg.is_empty() {
@@ -1326,21 +1505,21 @@ impl BotInner {
         if !self.accounts.allowed(uid) {
             if private {
                 let first_name = user_first_name(user);
-                let display_name = if first_name.is_empty() {
-                    "there"
-                } else {
-                    first_name
-                };
-                self.tell(
-                    chat_id,
-                    &format!(
-                        "👋 Hi {display_name}! I order groceries from a voice note or a quick text.\n\nI'm invite-only, so I've asked the admin to let you in. I'll message you right here when you're in."
-                    ),
-                );
                 if command == "/setup" {
-                    self.lock_state()
-                        .wants_setup
-                        .insert(uid, first_name.to_string());
+                    self.record_wants_setup(uid, first_name);
+                }
+                if self.allow_unapproved_reply(uid, "welcome", ALERT_REPEAT_SECS) {
+                    let display_name = if first_name.is_empty() {
+                        "there"
+                    } else {
+                        first_name
+                    };
+                    self.tell(
+                        chat_id,
+                        &format!(
+                            "👋 Hi {display_name}! I order groceries from a voice note or a quick text.\n\nI'm invite-only, so I've asked the admin to let you in. I'll message you right here when you're in."
+                        ),
+                    );
                 }
                 self.request_access(uid, user);
             }
@@ -1361,13 +1540,22 @@ impl BotInner {
             return;
         }
         if command == "/setup" {
-            if private {
-                self.start_setup(uid, user_first_name(user).to_string());
-            } else {
+            if !private {
                 self.tell(
                     chat_id,
                     "Send /setup in a private chat with me: it needs your phone number and OTP.",
                 );
+            } else if !self.accounts.can_setup(uid) {
+                if self.allow_unapproved_reply(uid, "setup_denied", ALERT_REPEAT_SECS) {
+                    self.tell(
+                        chat_id,
+                        "Only admin-approved users can connect their own shop account. I've asked the admin to let you in.",
+                    );
+                }
+                self.record_wants_setup(uid, user_first_name(user));
+                self.request_access(uid, user);
+            } else {
+                self.start_setup(uid, user_first_name(user).to_string());
             }
             return;
         }
@@ -1382,7 +1570,14 @@ impl BotInner {
             "/settings" => self.settings(chat_id, &hh),
             "/invite" => {
                 if self.owner(chat_id, uid, &hh) {
-                    self.invite(chat_id, &hh);
+                    if private {
+                        self.invite(chat_id, &hh);
+                    } else {
+                        self.tell(
+                            chat_id,
+                            "Send /invite in a private chat with me: the link lets anyone who opens it order from your account.",
+                        );
+                    }
                 }
             }
             "/limit" | "/minimum" | "/ordering" => {
@@ -1391,7 +1586,7 @@ impl BotInner {
                 }
             }
             "/basket" => {
-                if self.jobs.unfinished_tasks() > 0 {
+                if self.jobs.is_busy_for(&hh.id) {
                     self.tell(
                         chat_id,
                         "An order is in progress; send /basket again once it's done.",
@@ -1400,10 +1595,15 @@ impl BotInner {
                     self.show_basket(chat_id, &hh);
                 }
             }
-            "/clear" => self.queue(Job::Clear {
-                chat_id,
-                household_id: hh.id,
-            }),
+            "/clear" => {
+                self.try_queue(
+                    chat_id,
+                    Job::Clear {
+                        chat_id,
+                        household_id: hh.id,
+                    },
+                );
+            }
             "/usual" => {
                 let due = hh.ledger().due(None);
                 let text = if !due.is_empty() {
@@ -1416,30 +1616,42 @@ impl BotInner {
                 };
                 self.tell(chat_id, &text);
             }
-            "/reset" => self.queue(Job::ResetCmd {
-                chat_id,
-                household_id: hh.id,
-                arg: arg.to_string(),
-            }),
+            "/reset" => {
+                self.try_queue(
+                    chat_id,
+                    Job::ResetCmd {
+                        chat_id,
+                        household_id: hh.id,
+                        arg: arg.to_string(),
+                    },
+                );
+            }
             _ => {
                 if let Some(file_id) = voice.and_then(|v| v.get("file_id")).and_then(Value::as_str)
                 {
-                    self.queue(Job::Voice {
+                    self.try_queue(
                         chat_id,
-                        uid,
-                        household_id: hh.id,
-                        file_id: file_id.to_string(),
-                    });
+                        Job::Voice {
+                            chat_id,
+                            uid,
+                            household_id: hh.id,
+                            file_id: file_id.to_string(),
+                        },
+                    );
                 } else if !text.is_empty() && command.is_empty() {
-                    if self.jobs.unfinished_tasks() > 0 {
+                    let busy = self.jobs.unfinished_tasks() > 0;
+                    if self.try_queue(
+                        chat_id,
+                        Job::Handle {
+                            chat_id,
+                            uid,
+                            household_id: hh.id,
+                            text: text.to_string(),
+                        },
+                    ) && busy
+                    {
                         self.tell(chat_id, "Another order is in progress; yours is next.");
                     }
-                    self.queue(Job::Handle {
-                        chat_id,
-                        uid,
-                        household_id: hh.id,
-                        text: text.to_string(),
-                    });
                 }
             }
         }
@@ -1479,7 +1691,7 @@ impl BotInner {
         tracing::info!(kind = log_kind, "button pressed");
 
         if kind == "now" {
-            self.now(cb, hh.as_ref(), arg);
+            self.now(cb, uid, hh.as_ref(), arg);
             return;
         }
         let cb_id = cb.get("id").and_then(Value::as_str).unwrap_or("");
@@ -1514,38 +1726,48 @@ impl BotInner {
             && let (Some(cid), Some(mid)) = (msg_chat_id, msg_id)
             && arg.starts_with(&prefix)
         {
-            self.queue(Job::AnswerOthers {
-                chat_id: cid,
-                message_id: mid,
-                household_id: hh.id,
-                yes: arg.ends_with(":y"),
-            });
+            self.try_queue(
+                cid,
+                Job::AnswerOthers {
+                    chat_id: cid,
+                    by_uid: Some(uid),
+                    message_id: mid,
+                    household_id: hh.id,
+                    yes: arg.ends_with(":y"),
+                },
+            );
         } else if kind == "reset"
             && let (Some(cid), Some(mid)) = (msg_chat_id, msg_id)
             && let Some(key) = arg.strip_prefix(&prefix)
         {
-            self.queue(Job::ResetButton {
-                chat_id: cid,
-                message_id: mid,
-                household_id: hh.id,
-                key: key.to_string(),
-            });
+            self.try_queue(
+                cid,
+                Job::ResetButton {
+                    chat_id: cid,
+                    message_id: mid,
+                    household_id: hh.id,
+                    key: key.to_string(),
+                },
+            );
         } else if kind == "reset_all"
             && let (Some(cid), Some(mid)) = (msg_chat_id, msg_id)
             && arg == hh.id
         {
-            self.queue(Job::ResetButton {
-                chat_id: cid,
-                message_id: mid,
-                household_id: hh.id,
-                key: String::new(),
-            });
+            self.try_queue(
+                cid,
+                Job::ResetButton {
+                    chat_id: cid,
+                    message_id: mid,
+                    household_id: hh.id,
+                    key: String::new(),
+                },
+            );
         } else {
-            self.pick(&hh, data);
+            self.pick(&hh, Some(uid), data);
         }
     }
 
-    fn now(&self, cb: &Value, hh: Option<&Household>, household: &str) {
+    fn now(&self, cb: &Value, uid: i64, hh: Option<&Household>, household: &str) {
         let cb_id = cb.get("id").and_then(Value::as_str).unwrap_or("");
         let Some(hh) = hh else {
             self.deps
@@ -1575,20 +1797,26 @@ impl BotInner {
             return;
         }
         let busy = self.jobs.unfinished_tasks() > 0;
+        let queued = self.try_queue(
+            chat_id,
+            Job::Order {
+                chat_id,
+                by_uid: Some(uid),
+                household_id: hh.id.clone(),
+                items: Vec::new(),
+                when: "now".to_string(),
+            },
+        );
         self.deps.tg.answer(
             cb_id,
-            Some(if busy {
+            Some(if !queued {
+                "Too many requests in progress; please wait a moment."
+            } else if busy {
                 "Ordering right after what's in progress …"
             } else {
                 "Ordering …"
             }),
         );
-        self.queue(Job::Order {
-            chat_id,
-            household_id: hh.id.clone(),
-            items: Vec::new(),
-            when: "now".to_string(),
-        });
     }
 
     fn voice(
@@ -1676,7 +1904,7 @@ impl BotInner {
             Vec::new()
         };
         if !r.add.is_empty() || !checks.is_empty() {
-            return self.add(chat_id, &hh, &r, address, checks, &skip_past);
+            return self.add(chat_id, uid, &hh, &r, address, checks, &skip_past);
         }
         if let Some((ref aid, ref alabel)) = address
             && !hh.ledger().basket().is_empty()
@@ -1684,7 +1912,8 @@ impl BotInner {
             hh.ledger().set_address(Some((aid, alabel)));
         }
         if r.now {
-            return self.order(chat_id, &hh, &[], "now", None);
+            let when = if hh.place_orders { "now" } else { "hold" };
+            return self.order(chat_id, Some(uid), &hh, &[], when, None);
         }
         if r.show_basket || !r.change.is_empty() || !r.address.is_empty() {
             self.show_basket(chat_id, &hh);
@@ -1880,16 +2109,24 @@ impl BotInner {
         Ok(None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn add(
         self: &Arc<Self>,
         chat_id: i64,
+        uid: i64,
         hh: &Household,
         r: &Request,
         address: Option<(String, String)>,
         mut checks: Vec<Check>,
         skip_past: &HashSet<String>,
     ) -> Result<(), JobError> {
-        let when = if r.now { "now" } else { "hold" };
+        let when = if r.now && hh.place_orders {
+            "now"
+        } else if r.add.is_empty() {
+            "change"
+        } else {
+            "hold"
+        };
         let catalog = hh.catalog();
         let planned = plan(&r.add, &catalog);
         let mut found: Vec<(String, Qty, Vec<Choice>)> = Vec::new();
@@ -1944,15 +2181,28 @@ impl BotInner {
                 .collect();
         }
 
+        let basket_map: HashMap<String, Qty> = hh.ledger().basket().into_iter().collect();
         let ready_items = combine(&planned.ready, &auto_ready);
         let mut ready = Vec::new();
         for (key, qty) in ready_items {
-            if let Some(usual) = orders::unusual(hh, &key, &qty) {
+            let existing = basket_map.get(&key);
+            let combined_qty = match existing {
+                Some(prev) => combine(
+                    &[(key.clone(), prev.clone())],
+                    &[(key.clone(), qty.clone())],
+                )
+                .into_iter()
+                .next()
+                .map(|(_, q)| q)
+                .unwrap_or_else(|| qty.clone()),
+                None => qty.clone(),
+            };
+            if let Some(usual) = orders::unusual(hh, &key, &combined_qty) {
                 checks.push(Check {
                     item: key,
-                    asked: qty,
+                    asked: combined_qty,
                     usual,
-                    change: false,
+                    change: existing.is_some(),
                     ids: Vec::new(),
                 });
             } else {
@@ -2000,7 +2250,7 @@ impl BotInner {
                 return Ok(());
             }
             let addr = address.as_ref().map(|(id, l)| (id.as_str(), l.as_str()));
-            return self.order(chat_id, hh, &ready, when, addr);
+            return self.order(chat_id, Some(uid), hh, &ready, when, addr);
         }
         if !ready.is_empty() {
             hh.ledger()
@@ -2092,6 +2342,75 @@ impl BotInner {
         }
     }
 
+    fn sweep_expired_picking(&self) {
+        let now = now_epoch_secs();
+        let pick_wait = self.deps.pick_wait_duration.as_secs_f64();
+        let stale: Vec<Picking> = {
+            let mut st = self.lock_state();
+            let expired_keys: Vec<String> = st
+                .picking
+                .iter()
+                .filter(|(_, v)| now - v.started >= pick_wait)
+                .map(|(k, _)| k.clone())
+                .collect();
+            expired_keys
+                .into_iter()
+                .filter_map(|k| st.picking.shift_remove(&k))
+                .collect()
+        };
+        if stale.is_empty() {
+            return;
+        }
+        for old in stale {
+            if !old.picked.is_empty()
+                && let Some(hh) = self.accounts.get(&old.household)
+            {
+                hh.ledger()
+                    .set_basket(&combine(&hh.ledger().basket(), &old.picked));
+            }
+            for mid in old
+                .asks
+                .values()
+                .flat_map(|a| a.ids.iter())
+                .chain(old.checks.values().flat_map(|c| c.ids.iter()))
+                .flatten()
+            {
+                self.deps.tg.remove_buttons(old.chat_id, *mid);
+            }
+        }
+        self.save();
+    }
+
+    fn purge_household_picking(&self, household_id: &str) -> bool {
+        let removed: Vec<Picking> = {
+            let mut st = self.lock_state();
+            let keys: Vec<String> = st
+                .picking
+                .iter()
+                .filter(|(_, v)| v.household == household_id)
+                .map(|(k, _)| k.clone())
+                .collect();
+            keys.into_iter()
+                .filter_map(|k| st.picking.shift_remove(&k))
+                .collect()
+        };
+        if removed.is_empty() {
+            return false;
+        }
+        for old in removed {
+            for mid in old
+                .asks
+                .values()
+                .flat_map(|a| a.ids.iter())
+                .chain(old.checks.values().flat_map(|c| c.ids.iter()))
+                .flatten()
+            {
+                self.deps.tg.remove_buttons(old.chat_id, *mid);
+            }
+        }
+        true
+    }
+
     fn start_picking(
         &self,
         chat_id: i64,
@@ -2102,36 +2421,20 @@ impl BotInner {
         address: Option<(String, String)>,
     ) {
         let when_priority = |w: &str| match w {
-            "save" => 0u8,
+            "save" | "change" => 0u8,
             "hold" => 1,
             "now" => 2,
             _ => 1,
         };
+        self.sweep_expired_picking();
         let now = now_epoch_secs();
-        let pick_wait = self.deps.pick_wait_duration.as_secs_f64();
-        let (pid, stale, asks_to_send, checks_to_send) = {
+        let (pid, asks_to_send, checks_to_send) = {
             let mut st = self.lock_state();
-            let mine_keys: Vec<String> = st
+            let live_pid = st
                 .picking
                 .iter()
-                .filter(|(_, v)| v.chat_id == chat_id && v.household == hh.id)
-                .map(|(k, _)| k.clone())
-                .collect();
-            let mut stale = Vec::new();
-            let mut live_pid: Option<String> = None;
-            for k in mine_keys {
-                let is_stale = st
-                    .picking
-                    .get(&k)
-                    .is_some_and(|v| now - v.started >= pick_wait);
-                if is_stale {
-                    if let Some(old) = st.picking.shift_remove(&k) {
-                        stale.push(old);
-                    }
-                } else if live_pid.is_none() {
-                    live_pid = Some(k);
-                }
-            }
+                .find(|(_, v)| v.chat_id == chat_id && v.household == hh.id)
+                .map(|(k, _)| k.clone());
             let pid = live_pid.unwrap_or_else(|| {
                 let id = hex::encode(rand::random::<[u8; 4]>());
                 let mut p = Picking::new(chat_id, &hh.id);
@@ -2162,22 +2465,8 @@ impl BotInner {
                 picking.address = Some(addr);
             }
             picking.started = now;
-            (pid, stale, asks_to_send, checks_to_send)
+            (pid, asks_to_send, checks_to_send)
         };
-
-        for old in stale {
-            hh.ledger()
-                .set_basket(&combine(&hh.ledger().basket(), &old.picked));
-            for mid in old
-                .asks
-                .values()
-                .flat_map(|a| a.ids.iter())
-                .chain(old.checks.values().flat_map(|c| c.ids.iter()))
-                .flatten()
-            {
-                self.deps.tg.remove_buttons(chat_id, *mid);
-            }
-        }
 
         for (n, ask) in asks_to_send {
             self.send_ask(chat_id, &pid, n, &ask, 0);
@@ -2345,6 +2634,7 @@ impl BotInner {
     fn answer_others(
         self: &Arc<Self>,
         chat_id: i64,
+        by_uid: Option<i64>,
         message_id: i64,
         hh: &Household,
         yes: bool,
@@ -2369,12 +2659,12 @@ impl BotInner {
             .edit_text(chat_id, message_id, &format!("{key}: {status}"));
         tracing::info!(allowed = yes, "others answered");
         if hh.ledger().asked().is_empty() {
-            self.order(chat_id, hh, &[], &when, None)?;
+            self.order(chat_id, by_uid, hh, &[], &when, None)?;
         }
         Ok(())
     }
 
-    fn pick(&self, hh: &Household, data: &str) {
+    fn pick(&self, hh: &Household, by_uid: Option<i64>, data: &str) {
         let mut parts = data.rsplitn(3, ':');
         let (Some(choice), Some(n_raw), Some(pid)) = (parts.next(), parts.next(), parts.next())
         else {
@@ -2542,6 +2832,7 @@ impl BotInner {
         if let Some(picking) = settled_picking {
             self.queue(Job::Settled {
                 chat_id,
+                by_uid,
                 household_id: hh.id.clone(),
                 picking: Box::new(picking),
             });
@@ -2551,6 +2842,7 @@ impl BotInner {
     fn settled(
         self: &Arc<Self>,
         chat_id: i64,
+        by_uid: Option<i64>,
         hh: &Household,
         picking: Picking,
     ) -> Result<(), JobError> {
@@ -2566,15 +2858,21 @@ impl BotInner {
         if picking.when == "save" && picked.is_empty() && picking.changed.is_empty() {
             return Ok(());
         }
-        if !picked.is_empty()
-            || picking.when == "now"
-            || (!hh.ledger().basket().is_empty() && picking.changed.is_empty())
-        {
+        if picking.when == "change" && picked.is_empty() && !picking.changed.is_empty() {
+            self.show_basket(chat_id, hh);
+            return Ok(());
+        }
+        let when = if picking.when == "now" && !hh.place_orders {
+            "hold"
+        } else {
+            picking.when.as_str()
+        };
+        if !picked.is_empty() || when == "now" || !hh.ledger().basket().is_empty() {
             let addr = picking
                 .address
                 .as_ref()
                 .map(|(id, l)| (id.as_str(), l.as_str()));
-            return self.order(chat_id, hh, &picked, &picking.when, addr);
+            return self.order(chat_id, by_uid, hh, &picked, when, addr);
         }
         if !picking.changed.is_empty() {
             self.show_basket(chat_id, hh);
@@ -2769,7 +3067,13 @@ impl BotInner {
         );
     }
 
-    fn hold(self: &Arc<Self>, chat_id: i64, hh: &Household, duration: Duration) {
+    fn hold(
+        self: &Arc<Self>,
+        chat_id: i64,
+        by_uid: Option<i64>,
+        hh: &Household,
+        duration: Duration,
+    ) {
         let until =
             Local::now().naive_local() + chrono::Duration::from_std(duration).unwrap_or_default();
         let token = self.alloc_token();
@@ -2778,12 +3082,20 @@ impl BotInner {
             token,
             cancelled: Arc::clone(&cancelled),
         };
-        {
+        let hold_by_changed = {
             let mut st = self.lock_state();
             if let Some(old) = st.holds.insert(hh.id.clone(), handle) {
                 old.cancel();
             }
+            let changed = match by_uid {
+                Some(uid) => st.hold_by.insert(hh.id.clone(), uid) != Some(uid),
+                None => st.hold_by.remove(&hh.id).is_some(),
+            };
             hh.ledger().set_hold(Some((chat_id, until)));
+            changed
+        };
+        if hold_by_changed {
+            self.save();
         }
         let me = Arc::clone(self);
         let household_id = hh.id.clone();
@@ -2797,6 +3109,7 @@ impl BotInner {
                 me.jobs.push(
                     Job::Release {
                         chat_id,
+                        by_uid,
                         household_id,
                         token,
                     },
@@ -2808,7 +3121,7 @@ impl BotInner {
 
     /// Returns `false` if there is no active hold, or its token does not match `expected_token`.
     fn unhold(&self, hh: &Household, expected_token: Option<u64>) -> bool {
-        let current = {
+        let (current, hold_by_changed) = {
             let mut st = self.lock_state();
             let matches = st
                 .holds
@@ -2818,11 +3131,15 @@ impl BotInner {
                 return false;
             }
             let removed = st.holds.remove(&hh.id);
+            let changed = st.hold_by.remove(&hh.id).is_some();
             hh.ledger().set_hold(None);
-            removed
+            (removed, changed)
         };
         if let Some(handle) = current {
             handle.cancel();
+        }
+        if hold_by_changed {
+            self.save();
         }
         true
     }
@@ -2842,9 +3159,20 @@ impl BotInner {
         }
     }
 
-    /// Returns the owner instead of the private chat (positive id) of someone who left.
-    fn chat_for(&self, hh: &Household, chat_id: i64) -> i64 {
-        if chat_id > 0 && !hh.members.contains(&chat_id) {
+    /// Returns the departed member's uid if the member who started the hold left the household.
+    fn hold_departed_member(
+        &self,
+        hh: &Household,
+        chat_id: i64,
+        by_uid: Option<i64>,
+    ) -> Option<i64> {
+        let initiator = by_uid.or_else(|| (chat_id > 0).then_some(chat_id))?;
+        (!hh.members.contains(&initiator)).then_some(initiator)
+    }
+
+    /// Returns the owner instead of a chat whose hold initiator has left the household.
+    fn chat_for(&self, hh: &Household, chat_id: i64, by_uid: Option<i64>) -> i64 {
+        if self.hold_departed_member(hh, chat_id, by_uid).is_some() {
             hh.owner
         } else {
             chat_id
@@ -2852,6 +3180,7 @@ impl BotInner {
     }
 
     fn has_open_picking(&self, hh: &Household) -> bool {
+        self.sweep_expired_picking();
         let now = now_epoch_secs();
         let pick_wait = self.deps.pick_wait_duration.as_secs_f64();
         let st = self.lock_state();
@@ -2860,29 +3189,35 @@ impl BotInner {
             .any(|p| p.household == hh.id && now - p.started < pick_wait)
     }
 
-    fn release(self: &Arc<Self>, chat_id: i64, hh: &Household, token: u64) -> Result<(), JobError> {
+    fn release(
+        self: &Arc<Self>,
+        chat_id: i64,
+        by_uid: Option<i64>,
+        hh: &Household,
+        token: u64,
+    ) -> Result<(), JobError> {
         if !self.unhold(hh, Some(token)) {
             return Ok(());
         }
         if self.has_open_picking(hh) {
-            self.hold(chat_id, hh, self.deps.pick_hold_duration);
+            self.hold(chat_id, by_uid, hh, self.deps.pick_hold_duration);
             return Ok(());
         }
-        let to = self.chat_for(hh, chat_id);
-        if to != chat_id {
+        if let Some(departed) = self.hold_departed_member(hh, chat_id, by_uid) {
             let text = format!(
                 "⏸ The waiting order wasn't placed, since {} left. {KEPT}",
-                self.accounts.name(chat_id)
+                self.accounts.name(departed)
             );
-            self.offer_now(to, hh, &text);
+            self.offer_now(hh.owner, hh, &text);
             return Ok(());
         }
-        self.order(chat_id, hh, &[], "due", None)
+        self.order(chat_id, by_uid, hh, &[], "due", None)
     }
 
     fn order(
         self: &Arc<Self>,
         chat_id: i64,
+        by_uid: Option<i64>,
         hh: &Household,
         items: &[(String, Qty)],
         when: &str,
@@ -2936,7 +3271,7 @@ impl BotInner {
         logs::with_fields(
             &[
                 ("unavailable", json!(out.unavailable)),
-                ("problems", json!(out.problems)),
+                ("problems", json!(out.logged_problems)),
             ],
             || {
                 tracing::info!(
@@ -2991,7 +3326,7 @@ impl BotInner {
                 basket_text(hh)
             );
             let msg = format!("{text}\n{details}").trim().to_string();
-            self.hold(chat_id, hh, self.deps.hold_duration);
+            self.hold(chat_id, by_uid, hh, self.deps.hold_duration);
             self.offer_now(chat_id, hh, &msg);
             return Ok(());
         } else if out.asking_first {
@@ -3039,8 +3374,9 @@ impl BotInner {
             .unwrap_or_default();
         tracing::info!("access requested");
         let buttons = vec![(format!("✅ Let {name} in"), format!("allow:{uid}"))];
-        self.alert(
+        self.alert_keyed(
             self.cfg.admin_id,
+            &format!("access_request:{uid}"),
             &format!("{name}{handle} wants to use the bot."),
             Some(&buttons),
         );
@@ -3050,10 +3386,10 @@ impl BotInner {
         if uid != self.cfg.admin_id {
             return false;
         }
-        if !self.accounts.allowed(new_uid) {
+        if !self.accounts.is_approved(new_uid) {
             self.accounts.allow(new_uid);
             tracing::info!(granted_user_id = new_uid, "access granted");
-            let wanted = self.lock_state().wants_setup.remove(&new_uid);
+            let wanted = self.take_wants_setup(new_uid);
             if let Some(name) = wanted {
                 self.tell(new_uid, "🎉 You're in!");
                 self.start_setup(new_uid, name);
@@ -3086,6 +3422,7 @@ impl BotInner {
     }
 
     fn join(&self, chat_id: i64, uid: i64, name: &str, code: &str, sure: bool) {
+        let code = code.trim().to_uppercase();
         let mine = self.accounts.household_of(uid);
         if let Some(ref mine) = mine
             && mine.owner == uid
@@ -3100,10 +3437,22 @@ impl BotInner {
         }
         let other = self
             .accounts
-            .invited(code)
+            .invited(&code)
             .and_then(|hid| self.accounts.get(&hid));
+        let Some(other) = other else {
+            tracing::info!(reason = "expired or used", "invite rejected");
+            if self.accounts.allowed(uid)
+                || self.allow_unapproved_reply(uid, "bad_invite", UNAPPROVED_INVITE_COOLDOWN_SECS)
+            {
+                self.tell(
+                    chat_id,
+                    "That invite link has expired or was used. Ask for a new one.",
+                );
+            }
+            return;
+        };
         if !sure
-            && let (Some(mine), Some(other)) = (&mine, &other)
+            && let Some(ref mine) = mine
             && other.id != mine.id
         {
             tracing::info!("invite needs confirming");
@@ -3121,6 +3470,27 @@ impl BotInner {
             self.say(chat_id, &text, Some(&buttons), None, None);
             return;
         }
+        self.queue(Job::Join {
+            chat_id,
+            uid,
+            name: name.to_string(),
+            code,
+        });
+    }
+
+    fn complete_join(&self, chat_id: i64, uid: i64, name: &str, code: &str) {
+        let old = self.accounts.household_of(uid);
+        if let Some(ref old) = old
+            && old.owner == uid
+            && old.members.len() == 1
+        {
+            tracing::info!(reason = "owns an account", "invite rejected");
+            self.tell(
+                chat_id,
+                "You have your own shop account here. /leave it first, then open the link.",
+            );
+            return;
+        }
         let Some(hh) = self.accounts.join(uid, name, code) else {
             tracing::info!(reason = "expired or used", "invite rejected");
             self.tell(
@@ -3129,6 +3499,11 @@ impl BotInner {
             );
             return;
         };
+        if let Some(ref old) = old
+            && old.id != hh.id
+        {
+            self.finish_household_departure(old);
+        }
         tracing::info!(household_id = %hh.id, "household joined");
         self.lock_state().wants_setup.remove(&uid);
         let owner = self.accounts.name(hh.owner);
@@ -3145,6 +3520,33 @@ impl BotInner {
             hh.owner,
             &format!("👋 {who} joined your account and can order now."),
         );
+    }
+
+    fn finish_household_departure(&self, old: &Household) {
+        let now = self.accounts.get(&old.id);
+        let mut dirty = false;
+        if now.is_none() {
+            self.unhold(old, None);
+            if self.purge_household_picking(&old.id) {
+                dirty = true;
+            }
+        }
+        if now.as_ref().is_none_or(|n| n.owner != old.owner)
+            && self.lock_state().reconnected.remove(&old.id).is_some()
+        {
+            dirty = true;
+        }
+        if dirty {
+            self.save();
+        }
+        if let Some(now) = now
+            && now.owner != old.owner
+        {
+            self.tell(
+                now.owner,
+                "You now own this shop account. /setup to log it in with yours.",
+            );
+        }
     }
 
     fn invite(&self, chat_id: i64, hh: &Household) {
@@ -3202,7 +3604,7 @@ impl BotInner {
         let Some(hh) = self.accounts.household_of(uid) else {
             return false;
         };
-        if hh.owner != uid || member == uid {
+        if hh.owner != uid || member == uid || !hh.members.contains(&member) {
             return false;
         }
         self.queue(Job::DropMember {
@@ -3238,24 +3640,21 @@ impl BotInner {
             removed = chat_id != member,
             "household left"
         );
-        self.not_set_up(member, "You no longer order with that account. ");
+        if self.accounts.allowed(member) {
+            self.not_set_up(member, "You no longer order with that account. ");
+        } else {
+            self.say(
+                member,
+                "You no longer order with that account.",
+                None,
+                Some(&no_keyboard()),
+                None,
+            );
+        }
         if chat_id != member {
             self.tell(chat_id, &format!("Removed {}.", self.accounts.name(member)));
         }
-        let now = self.accounts.get(&hh.id);
-        if now.as_ref().is_none_or(|n| n.owner != hh.owner)
-            && self.lock_state().reconnected.remove(&hh.id).is_some()
-        {
-            self.save();
-        }
-        if let Some(now) = now
-            && now.owner != hh.owner
-        {
-            self.tell(
-                now.owner,
-                "You now own this shop account. /setup to log it in with yours.",
-            );
-        }
+        self.finish_household_departure(hh);
     }
 
     fn settings(&self, chat_id: i64, hh: &Household) {
@@ -3264,11 +3663,16 @@ impl BotInner {
         } else {
             "off, I ask first"
         };
+        let delivery = if chat_id < 0 {
+            address_label(&hh.address)
+        } else {
+            hh.address.as_str()
+        };
         self.tell(
             chat_id,
             &format!(
                 "Delivery: {} (/setup to change)\nDaily limit: ₹{}, ₹{} spent today (/limit 1500)\nSmallest order: ₹{} (/minimum 99)\nPlacing orders: {ordering} (/ordering on or off)",
-                hh.address,
+                delivery,
                 fmt_g(hh.daily_cap),
                 fmt_g(hh.ledger().spent_today()),
                 fmt_g(hh.min_order),
@@ -3340,6 +3744,7 @@ impl BotInner {
         if turned_off && self.unhold(hh, None) {
             self.queue(Job::Order {
                 chat_id,
+                by_uid: None,
                 household_id: hh.id.clone(),
                 items: Vec::new(),
                 when: "due".to_string(),
@@ -3684,7 +4089,7 @@ impl Bot {
     }
 
     pub fn pick(&self, hh: &Household, data: &str) {
-        self.inner.pick(hh, data);
+        self.inner.pick(hh, None, data);
     }
 
     pub fn offer(&self, chat_id: i64, choice: &Choice, qty: &Qty, data: &str) -> Option<i64> {
@@ -3696,7 +4101,7 @@ impl Bot {
     }
 
     pub fn settled(&self, chat_id: i64, hh: &Household, picking: Picking) {
-        let _ = self.inner.settled(chat_id, hh, picking);
+        let _ = self.inner.settled(chat_id, None, hh, picking);
     }
 
     pub fn enqueue_custom(
@@ -3731,6 +4136,7 @@ impl Bot {
     pub fn enqueue_settled(&self, chat_id: i64, household_id: String, picking: Picking) {
         self.inner.queue(Job::Settled {
             chat_id,
+            by_uid: None,
             household_id,
             picking: Box::new(picking),
         });
