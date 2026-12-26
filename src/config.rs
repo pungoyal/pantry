@@ -2,15 +2,28 @@
 //! Accounts keep their own settings in `households.json`.
 
 use std::env;
+use std::fmt;
 use std::path::PathBuf;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Config {
     pub telegram_token: String,
     pub admin_id: i64,
     pub data_dir: PathBuf,
     pub health_hour: u32,
     pub gemini_api_key: String,
+}
+
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Config")
+            .field("telegram_token", &"<redacted>")
+            .field("admin_id", &self.admin_id)
+            .field("data_dir", &self.data_dir)
+            .field("health_hour", &self.health_hour)
+            .field("gemini_api_key", &"<redacted>")
+            .finish()
+    }
 }
 
 fn required<F>(lookup: &F, names: &[&str]) -> Result<String, String>
@@ -85,5 +98,21 @@ mod tests {
         assert_eq!(cfg.gemini_api_key, "gemkey");
         assert_eq!(cfg.data_dir, PathBuf::from("/data"));
         assert_eq!(cfg.health_hour, 9);
+    }
+
+    #[test]
+    fn debug_redacts_secrets() {
+        let cfg = Config {
+            telegram_token: "123456:SUPER_SECRET_TG_TOKEN".to_string(),
+            admin_id: 42,
+            data_dir: PathBuf::from("/data"),
+            health_hour: 9,
+            gemini_api_key: "AIzaSUPER_SECRET_GEMINI_KEY".to_string(),
+        };
+        let rendered = format!("{cfg:?} {cfg:#?}");
+        assert!(!rendered.contains("SUPER_SECRET_TG_TOKEN"), "{rendered}");
+        assert!(!rendered.contains("SUPER_SECRET_GEMINI_KEY"), "{rendered}");
+        assert!(rendered.contains("<redacted>"), "{rendered}");
+        assert!(rendered.contains("42"), "{rendered}");
     }
 }

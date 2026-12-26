@@ -3,7 +3,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::fs::{File, OpenOptions};
+use std::fs::{File, OpenOptions, Permissions};
+use std::io;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
@@ -19,7 +21,7 @@ use url::{Url, form_urlencoded};
 
 use crate::catalog::{Product, normalize};
 use crate::fmt::{fmt_g, now_epoch_secs, rupees_from_paise};
-use crate::http::{HttpClient, HttpMethod, HttpRequest, HttpResponse};
+use crate::http::{HttpClient, HttpMethod, HttpRequest, HttpResponse, MAX_API_BODY_BYTES};
 use crate::store;
 
 pub const SITE: &str = "https://www.zepto.com";
@@ -39,7 +41,9 @@ pub const NOT_ANSWERING: &str = "the shop is not answering; try again in a minut
 const DEFAULT_TOKEN_TTL_SECS: f64 = 7.0 * 86400.0;
 const CONFIRM_DELAY: Duration = Duration::from_secs(5);
 const ADDRESSED: &[&str] = &[
+    "list_saved_addresses",
     "select_saved_address",
+    "search_products",
     "create_order",
     "create_wallet_order",
 ];
@@ -264,10 +268,19 @@ fn send_request(
         body,
         timeout: Duration::from_secs(TIMEOUT_SECS),
     };
-    http.send(req).map_err(|e| {
+    let resp = http.send_limited(req, MAX_API_BODY_BYTES).map_err(|e| {
         tracing::info!(host = %host_of(url), error = %e.kind, "shop unreachable");
         ShopError::new(NOT_ANSWERING)
-    })
+    })?;
+    if resp.body.len() > MAX_API_BODY_BYTES {
+        tracing::info!(
+            host = %host_of(url),
+            error = "ResponseTooLarge",
+            "shop unreachable"
+        );
+        return Err(ShopError::new(NOT_ANSWERING));
+    }
+    Ok(resp)
 }
 
 fn request_json_get(http: &dyn HttpClient, url: &str) -> Result<(u16, Value), ShopError> {
@@ -620,22 +633,34 @@ impl ZeptoSession {
 
     /// Locked across processes (`check` runs beside the bot): a refresh token works once.
     fn renew(&mut self) -> Result<(), ShopError> {
+        if !self.login_file.exists() {
+            return Err(ShopError::new(NOT_CONNECTED));
+        }
         let lock_path = self.login_file.with_extension("lock");
         let lock_file = OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(false)
+            .mode(0o600)
             .open(&lock_path)
             .map_err(|e| {
-                tracing::info!(error = %e, "login lock failed");
-                ShopError::new(NOT_ANSWERING)
+                if e.kind() == io::ErrorKind::NotFound {
+                    ShopError::new(NOT_CONNECTED)
+                } else {
+                    tracing::info!(error = %e, "login lock failed");
+                    ShopError::new(NOT_ANSWERING)
+                }
             })?;
+        let _ = lock_file.set_permissions(Permissions::from_mode(0o600));
         FileExt::lock(&lock_file).map_err(|e| {
             tracing::info!(error = %e, "login lock failed");
             ShopError::new(NOT_ANSWERING)
         })?;
         let _guard = FileLockGuard(lock_file);
 
+        if !self.login_file.exists() {
+            return Err(ShopError::new(NOT_CONNECTED));
+        }
         let saved = Value::Object(store::read_map(&self.login_file));
         if has_tokens(&saved) && saved.get("refresh_token") != self.login.get("refresh_token") {
             self.login = saved;
@@ -673,6 +698,11 @@ impl ZeptoSession {
             } else {
                 NOT_ANSWERING
             }));
+        }
+        // Re-check under `session.lock`: if the owner left mid-refresh, do not write tokens back.
+        if !self.login_file.exists() {
+            tracing::info!("login removed during renewal");
+            return Err(ShopError::new(NOT_CONNECTED));
         }
         self.login = extract_tokens(&reply, &client_id);
         // The old refresh token no longer works; persist immediately.
